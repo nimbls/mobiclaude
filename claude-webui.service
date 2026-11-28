@@ -1,0 +1,14 @@
+# systemd user-сервис. Установка — см. README.md, раздел «Автозапуск».
+[Unit]
+Description=Claude web UI
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/mobiclaude
+EnvironmentFile=%h/.config/claude-webui.env
+ExecStart=%h/mobiclaude/.venv/bin/uvicorn server:app --host ${WEBUI_HOST} --port ${WEBUI_PORT}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

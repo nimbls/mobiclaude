@@ -1,0 +1,3271 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1b1a18">
+<title>Claude на сервере</title>
+<meta name="webui-version" content="__WEBUI_VERSION__">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<script>
+  // тема до отрисовки, чтобы не мигало
+  try { const t = localStorage.getItem("webui_theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+  // и размер шрифта (в процентах от обычного; все размеры текста на странице в rem)
+  try { const f = +localStorage.getItem("webui_font"); if (f >= 50 && f <= 200) document.documentElement.style.fontSize = f + "%"; } catch (e) {}
+  // и вид плиток шапки: "min" — только значки в один ряд
+  try { if (localStorage.getItem("webui_tiles") === "min") document.documentElement.dataset.tiles = "min"; } catch (e) {}
+</script>
+<style>
+  :root {
+    --bg: #faf9f6; --fg: #1f1e1c; --muted: #77736b; --card: #ffffff; --line: #e4e1da;
+    --accent: #c4663f; --accent-fg: #fff; --user: #efe9df; --ok: #2f7d4f; --err: #b3392f; --code: #f2f0eb;
+  }
+  /* тема: по умолчанию как в системе, кнопка в настройках закрепляет день или ночь (data-theme) */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #1b1a18; --fg: #ece9e2; --muted: #9a958b; --card: #252421; --line: #3a3833;
+      --accent: #d9774c; --accent-fg: #1b1a18; --user: #33302b; --ok: #5cb882; --err: #e0675c; --code: #2d2b27;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #1b1a18; --fg: #ece9e2; --muted: #9a958b; --card: #252421; --line: #3a3833;
+    --accent: #d9774c; --accent-fg: #1b1a18; --user: #33302b; --ok: #5cb882; --err: #e0675c; --code: #2d2b27;
+  }
+  :root { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; } }
+  * { box-sizing: border-box; }
+  /* Поля по краям: в альбомной ориентации (широкий монитор, повёрнутый телефон) содержимое
+     идёт колонкой до ~60rem (960 px при обычном шрифте) по центру, фон панелей остаётся во всю ширину.
+     --gl/--gr — отступ слева/справа поверх обычного, не меньше выреза экрана (safe-area). */
+  :root { --gutter: 0px; }
+  @media (orientation: landscape) and (min-width: 600px) {
+    :root { --gutter: max(5vw, calc((100vw - 60rem) / 2)); }
+  }
+  :root { --gl: max(var(--gutter), env(safe-area-inset-left)); --gr: max(var(--gutter), env(safe-area-inset-right)); }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font: 1rem/1.45 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; gap: 8px; align-items: center; padding: 4px 8px;
+    padding-top: max(4px, env(safe-area-inset-top));
+    padding-left: calc(8px + var(--gl)); padding-right: calc(8px + var(--gr));
+    border-bottom: 1px solid var(--line); background: var(--card);
+  }
+  #title {
+    flex: 1 1 0; min-width: 0; display: flex; align-items: baseline; gap: 6px; min-height: 0; padding: 2px 0;
+    border: 0; background: none; text-align: left; font-size: 0.9375rem; font-weight: 600; color: var(--fg);
+  }
+  #titleText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #title .pen { color: var(--muted); font-weight: 400; font-size: 0.8125rem; }
+  /* Плитки шапки: значок, число и цвет, без подписей. Текст — в подсказке и по тапу (#tilePop). */
+  #tiles { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+  .tile {
+    --tc: var(--muted);
+    position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+    min-width: 2.25rem; min-height: 2.125rem; padding: 0 5px; border-radius: 4px; cursor: pointer;
+    border: 1px solid color-mix(in srgb, var(--tc) 35%, var(--line));
+    background: color-mix(in srgb, var(--tc) 12%, var(--card)); color: var(--tc);
+    font-size: 0.8125rem; font-weight: 600; line-height: 1; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .tile[hidden] { display: none; }
+  .tile .num:empty { display: none; }
+  .tile .ic {
+    flex: none; width: 1.0625rem; height: 1.0625rem;
+    fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .tile.on { --tc: var(--ok); } .tile.warn, .tile.busy { --tc: var(--accent); } .tile.err { --tc: var(--err); } .tile.plain { --tc: var(--fg); }
+  .tile.busy .ic { animation: pulse 1s infinite; }
+  .tile.stale { opacity: .6; border-style: dashed; }
+  /* своё меню режимов: значок, название и пояснение; цвет значка — как у плитки этого режима */
+  #modeMenu {
+    position: fixed; z-index: 10; width: min(20rem, calc(100vw - 16px)); padding: 4px;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--card); box-shadow: 0 4px 16px rgba(0,0,0,.18);
+    overflow-y: auto; overscroll-behavior: contain;
+  }
+  #modeMenu[hidden] { display: none; }
+  #modeMenu button {
+    --tc: var(--fg);
+    display: flex; gap: 10px; align-items: center; width: 100%; min-height: 3rem; padding: 6px 8px;
+    border: 0; border-radius: 6px; background: none; color: var(--fg); text-align: left;
+  }
+  #modeMenu button:hover, #modeMenu button:focus-visible { background: var(--code); outline: none; }
+  #modeMenu button[aria-checked="true"] { background: color-mix(in srgb, var(--tc) 12%, var(--card)); }
+  #modeMenu .ic {
+    flex: none; width: 1.25rem; height: 1.25rem; color: var(--tc);
+    fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+  }
+  #modeMenu .warn { --tc: var(--accent); } #modeMenu .err { --tc: var(--err); }
+  #modeMenu .t { flex: 1; min-width: 0; }
+  #modeMenu b { display: block; font-size: 0.875rem; font-weight: 600; }
+  #modeMenu small { display: block; font-size: 0.75rem; color: var(--muted); line-height: 1.3; }
+  #modeMenu .chk { flex: none; width: 1rem; color: var(--accent); font-weight: 700; visibility: hidden; }
+  #modeMenu button[aria-checked="true"] .chk { visibility: visible; }
+  /* на телефоне название уже есть на вкладке: плитки — сетка 4×2 на всю ширину,
+     меню всегда в правом верхнем углу, остальные встают по порядку в свободные клетки */
+  @media (max-width: 600px) {
+    #title { display: none; }
+    #tiles { flex: 1; display: grid; grid-template-columns: repeat(4, 1fr); }
+    #menuBtn { grid-row: 1; grid-column: 4; }
+  }
+  @media (max-width: 380px) {
+    #tiles { gap: 3px; }
+    .tile { padding: 0 3px; }
+  }
+  /* минималистичный вид (настройки): только значок и цвет, числа — в подробностях по тапу; один ряд */
+  [data-tiles="min"] .tile .num { display: none; }
+  @media (max-width: 600px) {
+    [data-tiles="min"] #tiles { display: flex; flex-wrap: nowrap; }
+    [data-tiles="min"] .tile { flex: 1 1 0; min-width: 0; padding: 0; }
+  }
+  #tilePop {
+    position: fixed; z-index: 10; max-width: min(24rem, calc(100vw - 16px)); padding: 8px 10px;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--card); box-shadow: 0 4px 16px rgba(0,0,0,.18);
+    font-size: 0.8125rem;
+  }
+  #tilePop[hidden] { display: none; }
+  #popText { white-space: pre-line; overflow-wrap: anywhere; }
+  #popLog { margin: 8px 0 0; font-size: 0.6875rem; color: var(--muted); max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #popLog[hidden] { display: none; }
+  #termBtn { display: block; width: 100%; margin-top: 8px; }
+  #termBtn[hidden] { display: none; }
+  #termBtn .ic { font: 600 0.75rem ui-monospace, Menlo, monospace; color: var(--accent); margin-right: 4px; }
+  /* обзор изменений git и терминал: во весь экран на телефоне */
+  dialog#git, dialog#term, dialog#full, dialog#planEdit { padding: 0; width: min(1100px, calc(100vw - 32px)); height: calc(100dvh - 32px); max-height: none; max-width: none; }
+  dialog#git[open], dialog#term[open], dialog#full[open], dialog#planEdit[open] { display: flex; flex-direction: column; }
+  @media (max-width: 700px) { dialog#git, dialog#term, dialog#full, dialog#planEdit { width: 100vw; height: 100dvh; margin: 0; border: 0; border-radius: 0; } }
+  #termBody { flex: 1; min-height: 0; position: relative; background: var(--bg); }
+  .tbox { position: absolute; inset: 6px 4px 2px 8px; }
+  .tbox[hidden] { display: none; }
+  #termSub.bad { color: var(--err); }
+  /* строка клавиш, которых нет на экранной клавиатуре; Ctrl и Alt залипают до следующей клавиши */
+  #keys {
+    display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; padding: 6px 8px;
+    padding-bottom: max(6px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--card);
+  }
+  #keys::-webkit-scrollbar { display: none; }
+  #keys button { flex: none; min-width: 44px; min-height: 38px; padding: 4px 8px; font: 0.875rem ui-monospace, Menlo, monospace; }
+  #keys button.on { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .gbar {
+    display: flex; gap: 8px; align-items: center; padding: 8px 12px; padding-top: max(8px, env(safe-area-inset-top));
+    border-bottom: 1px solid var(--line);
+  }
+  .gbar .t { flex: 1; min-width: 0; }
+  .gbar .t b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gbar .t small { color: var(--muted); font-size: 0.75rem; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gbar button { flex: none; width: 40px; padding: 8px 0; }
+  .gbody { flex: 1; overflow-y: auto; padding: 8px 12px 12px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .gbody h3 { font-size: 0.8125rem; color: var(--muted); font-weight: 600; margin: 14px 0 6px; }
+  .gbody .empty { color: var(--muted); font-size: 0.875rem; }
+  details.gf { border: 1px solid var(--line); border-radius: 10px; margin: 6px 0; background: var(--card); overflow: hidden; }
+  details.gf > summary { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px; cursor: pointer; font-size: 0.875rem; list-style: none; }
+  details.gf > summary::-webkit-details-marker { display: none; }
+  details.gf > summary .p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  details.gf > summary .p small { color: var(--muted); }
+  details.gf > summary .st { flex: none; width: 1.6em; text-align: center; font: 600 0.75rem ui-monospace, Menlo, monospace; border-radius: 4px; padding: 1px 0; background: var(--code); }
+  .st.M { color: var(--accent); } .st.A, .st.U { color: var(--ok); } .st.D { color: var(--err); } .st.R { color: var(--muted); }
+  details.gf > summary .nums { flex: none; font: 0.75rem ui-monospace, Menlo, monospace; white-space: nowrap; }
+  .nums .a { color: var(--ok); } .nums .d { color: var(--err); }
+  details.gf > summary .when { flex: none; font-size: 0.75rem; color: var(--muted); white-space: nowrap; }
+  .diff { border-top: 1px solid var(--line); font: 0.75rem/1.45 ui-monospace, Menlo, monospace; }
+  .diff .ln { display: flex; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .diff .no { flex: none; width: 3.2em; padding-right: 6px; text-align: right; color: var(--muted); user-select: none; }
+  .diff .tx { flex: 1; min-width: 0; padding-right: 6px; }
+  .diff .add { background: color-mix(in srgb, var(--ok) 16%, transparent); }
+  .diff .del { background: color-mix(in srgb, var(--err) 16%, transparent); }
+  .diff .hunk { color: var(--accent); background: var(--code); }
+  .diff .fh { font-weight: 600; background: var(--code); padding: 6px 8px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .diff .meta { color: var(--muted); padding: 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .diff .note { color: var(--muted); padding: 6px 8px; }
+  /* загрузка файлов */
+  #uploads { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px calc(10px + var(--gr)) 6px calc(10px + var(--gl)); border-top: 1px solid var(--line); background: var(--bg); }
+  #uploads[hidden] { display: none; }
+  .up { font-size: 0.75rem; padding: 2px 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .up.err { color: var(--err); border-color: var(--err); }
+  .up.ok { color: var(--ok); }
+  body.drop main::after {
+    content: "Отпустите, чтобы загрузить в ~/incoming"; position: fixed; inset: 0; display: grid; place-items: center;
+    background: color-mix(in srgb, var(--bg) 80%, transparent); color: var(--accent); font-weight: 600; z-index: 20; pointer-events: none;
+  }
+  #attach { flex: none; width: 42px; padding: 8px 0; }
+  /* вопрос в сторону (/btw): панель над полем ввода, на её время основное поле прячется */
+  #btwBtn { flex: none; width: 42px; padding: 8px 0; font-weight: 700; position: relative; }
+  #btwBtn.has::after, #btwBtn.wait::after {
+    content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+  }
+  #btwBtn.wait::after { animation: blink 1s steps(1) infinite; }
+  body.btwOpen footer { display: none; }
+  #btw {
+    display: flex; flex-direction: column; max-height: 60vh; min-height: 0; flex: none;
+    border-top: 2px solid var(--accent); background: var(--card);
+    padding: 0 calc(8px + var(--gr)) max(8px, env(safe-area-inset-bottom)) calc(8px + var(--gl));
+  }
+  #btw[hidden] { display: none; }
+  #btw .bhead { display: flex; align-items: center; gap: 6px; padding: 6px 0; }
+  #btw .bhead .t { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.2; }
+  #btw .bhead small { color: var(--muted); font-size: 0.75rem; }
+  #btw .bhead button { min-height: 34px; padding: 4px 10px; font-size: 0.8125rem; }
+  #btwList { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px; }
+  #btwList .empty { color: var(--muted); font-size: 0.875rem; }
+  #btwList .bq { align-self: flex-end; max-width: 90%; background: var(--user); border-radius: 12px; padding: 6px 10px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.9375rem; }
+  #btwList .ba { position: relative; padding-right: 2.25rem; }
+  #btwList .ba > .cpa { position: absolute; top: 0; right: 0; min-height: 0; padding: 2px 6px; font-size: 0.8125rem; }
+  #btwList .ba > .cpa.done { color: var(--ok); border-color: var(--ok); }
+  #btwList .wait { color: var(--muted); font-size: 0.875rem; }
+  #btwList .wait .glyph { color: var(--accent); }
+  #btwList .err { color: var(--err); font-size: 0.875rem; }
+  #btw .bfoot { display: flex; gap: 8px; align-items: flex-end; }
+  #btwInput { max-height: 25vh; }
+  /* Список вариантов рисует браузер (Windows, Android): с прозрачным фоном он белый, а текст
+     светлый из тёмной темы — не читается. Задаём цвета темы явно, и для диалогов тоже. */
+  select option { background-color: var(--card); color: var(--fg); }
+  /* меню: шапка экрана с шестерёнкой (настройки) или «назад» в правом углу */
+  .menuHead { display: flex; align-items: center; gap: 8px; }
+  .menuHead > :first-child { flex: 1; margin: 0; }
+  .menuHead h3 { font-size: 1rem; }
+  .menuHead > .tile { flex: none; padding: 0 12px; }
+  #themeBtn { display: block; width: 100%; }
+  #fontRow, #tilesRow { display: flex; gap: 6px; }
+  #fontRow button, #tilesRow button { flex: 1; }
+  #tilesRow button[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--card)); font-weight: 600; }
+  #fontVal { font-size: 0.875rem; color: var(--muted); }
+  .dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--ok); } .dot.busy { background: var(--accent); animation: pulse 1s infinite; }
+  .dot.err { background: var(--err); }
+  @keyframes pulse { 50% { opacity: .3; } }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  button {
+    border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 8px 12px;
+    min-height: 40px; cursor: pointer;
+  }
+  button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  button.danger { color: var(--err); }
+  /* вкладки: у каждой свой диалог; лента каждой вкладки — свой .log, видна только активная */
+  #tabs {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 4px; padding: 6px calc(8px + var(--gr)) 0 calc(8px + var(--gl));
+    background: var(--card); border-bottom: 1px solid var(--line);
+  }
+  /* сверху листаются остальные вкладки, + стоит на месте у правого края */
+  #tabList { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  /* активная вкладка — отдельной строкой во всю ширину, прямо над лентой */
+  /* сетка с minmax(0, 1fr) и overflow: hidden: длинное название не распирает страницу шире экрана, а обрезается «…» */
+  #tabCur { grid-column: 1 / -1; min-width: 0; overflow: hidden; display: flex; margin-bottom: -1px; }
+  #tabCur:empty { display: none; }
+  /* вкладка одна: верхняя строка пустая, поэтому активная встаёт в неё слева от + */
+  #tabs.solo #tabList { display: none; }
+  #tabs.solo #tabCur { grid-row: 1; grid-column: 1; }
+  #tabs.solo #tabAdd { grid-row: 1; grid-column: 2; }
+  #tabCur .tab { flex: 1 1 0; width: 100%; min-width: 0; max-width: none; margin-bottom: 0; }
+  #tabCur .tab .name { flex: 1; min-width: 0; text-align: left; }
+  #tabList::-webkit-scrollbar { display: none; }
+  .tab {
+    flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 12em; min-height: 36px;
+    padding: 4px 10px; margin-bottom: -1px; border-radius: 10px 10px 0 0; border-color: transparent;
+    background: none; font-size: 0.8125rem; color: var(--muted);
+  }
+  .tab.active { background: var(--bg); border-color: var(--line); border-bottom-color: var(--bg); color: var(--fg); font-weight: 600; }
+  .tab.unread { color: var(--fg); font-weight: 600; }
+  .tab.unread:not(.active) .name::after { content: " •"; color: var(--accent); }
+  .tab .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tab .badge {
+    flex: none; min-width: 1.5em; height: 1.5em; border-radius: .75em; padding: 0 4px; font-size: 0.75rem; line-height: 1.5em;
+    background: var(--accent); color: var(--accent-fg); font-weight: 700; text-align: center;
+  }
+  .tab .ctx {
+    --tc: var(--ok); flex: none; padding: 1px 5px; border-radius: 4px; font-size: 0.75rem; font-weight: 600;
+    color: var(--tc); background: color-mix(in srgb, var(--tc) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--tc) 35%, var(--line));
+  }
+  .tab .ctx.warn { --tc: var(--accent); } .tab .ctx.err { --tc: var(--err); }
+  .tab .badge.q { background: none; color: var(--accent); border: 1px dashed var(--accent); line-height: calc(1.5em - 2px); }
+  /* крестик в рамке: у активной — справа и крупнее, у остальных — слева перед точкой и поменьше */
+  .tab .x {
+    flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; margin-right: -4px;
+    border: 1px solid var(--line); border-radius: 8px; font-size: 0.9375rem; line-height: 1; color: var(--muted); font-weight: 400;
+  }
+  .tab .x.fresh { margin-left: 2px; font-size: 1.0625rem; }
+  .tab:not(.active) .x { width: 20px; height: 20px; margin: 0 0 0 -4px; border-radius: 6px; font-size: 0.6875rem; }
+  /* выше соседних за счёт верхнего поля полосы: высота самой полосы не меняется */
+  .tab.add {
+    width: 44px; min-height: 40px; margin-top: -4px; justify-content: center;
+    border-color: var(--line); font-size: 1.25rem; font-weight: 700; color: var(--fg);
+  }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
+  /* последнее сообщение пользователя, когда оно ушло вверх за край ленты; тап — прокрутка к нему */
+  #pin {
+    position: absolute; z-index: 2; top: 6px; right: calc(12px + var(--gr)); max-width: min(88%, 40em); max-height: 60%;
+    display: flex; flex-direction: column; background: var(--user); border-radius: 14px 14px 4px 14px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .25);
+  }
+  #pin .txt {
+    padding: 6px 12px; cursor: pointer; white-space: pre-wrap; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  }
+  /* развёрнута: весь текст, длинный прокручивается внутри плашки */
+  #pin.open .txt { display: block; overflow-y: auto; min-height: 0; }
+  #pin .go { display: none; flex: none; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 4px 14px;
+             background: none; color: var(--accent); padding: 8px 12px; font: inherit; text-align: left; cursor: pointer; }
+  #pin.open .go { display: block; }
+  #pin[hidden] { display: none; }
+  .log {
+    flex: 1; overflow-y: auto; padding: 12px calc(12px + var(--gr)) 12px calc(12px + var(--gl));
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .log[hidden] { display: none; }
+  .msg { max-width: 100%; overflow-wrap: anywhere; }
+  .msg.user { align-self: flex-end; background: var(--user); padding: 8px 12px; border-radius: 14px 14px 4px 14px; white-space: pre-wrap; max-width: 88%; }
+  .msg.text pre, .msg.text code { background: var(--code); border-radius: 6px; font: 0.8125rem/1.4 ui-monospace, Menlo, monospace; }
+  .msg.text pre { padding: 8px; overflow-x: auto; white-space: pre; margin: 0 0 8px; }
+  .msg.text code { padding: 1px 4px; }
+  .msg.text pre code { padding: 0; background: none; }
+  /* блок кода с кнопкой «скопировать»: кнопка не уезжает при прокрутке длинных строк */
+  .msg.text .code { position: relative; margin: 0 0 8px; }
+  .msg.text .code pre { margin: 0; padding-right: 40px; }
+  .msg.text .code .copy {
+    position: absolute; top: 4px; right: 4px; min-height: 0; width: 30px; height: 30px; padding: 0;
+    border-radius: 6px; font-size: 0.875rem; line-height: 1; opacity: .75;
+  }
+  .msg.text .code .copy:hover, .msg.text .code .copy.done { opacity: 1; }
+  .msg.text .code .copy.done { color: var(--ok); border-color: var(--ok); }
+  /* «во весь экран» — под «скопировать»; блок не ниже двух кнопок */
+  .msg.text .code .fs {
+    position: absolute; top: 38px; right: 4px; min-height: 0; width: 30px; height: 30px; padding: 0;
+    border-radius: 6px; font-size: 0.875rem; line-height: 1; opacity: .75;
+  }
+  .msg.text .code.big pre { min-height: 72px; }
+  .msg.text .tblfs { display: block; min-height: 0; margin: -4px 0 8px auto; padding: 4px 10px; font-size: 0.8125rem; color: var(--muted); }
+  /* маркдаун */
+  .msg.text > :first-child { margin-top: 0; }
+  .msg.text > :last-child { margin-bottom: 0; }
+  .msg.text p { margin: 0 0 8px; }
+  .msg.text h1, .msg.text h2, .msg.text h3, .msg.text h4, .msg.text h5, .msg.text h6 { margin: 14px 0 6px; line-height: 1.25; }
+  .msg.text h1 { font-size: 1.3em; } .msg.text h2 { font-size: 1.18em; } .msg.text h3 { font-size: 1.06em; }
+  .msg.text h4, .msg.text h5, .msg.text h6 { font-size: 1em; }
+  .msg.text ul, .msg.text ol { margin: 0 0 8px; padding-left: 1.4em; }
+  .msg.text li { margin: 2px 0; }
+  .msg.text li > p { margin: 0; }
+  .msg.text li > ul, .msg.text li > ol, .msg.text li > pre, .msg.text li > .code { margin: 2px 0; }
+  .msg.text blockquote { margin: 0 0 8px; padding: 2px 0 2px 10px; border-left: 3px solid var(--line); color: var(--muted); }
+  .msg.text hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+  .msg.text a { color: var(--accent); }
+  .msg.text img { display: block; max-width: 100%; height: auto; max-height: 80vh; margin: 4px 0 8px; border-radius: 6px; background: var(--code); }
+  .msg.text .tbl { overflow-x: auto; margin: 0 0 8px; }
+  .msg.text table { border-collapse: collapse; font-size: 0.875rem; }
+  .msg.text th, .msg.text td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+  .msg.text th { background: var(--code); }
+  details.tool { border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: 0.875rem; }
+  details.tool summary { padding: 7px 10px; cursor: pointer; color: var(--muted); list-style: none; }
+  details.tool summary::-webkit-details-marker { display: none; }
+  /* строка 1: «Команда» + что делает; строка 2: сама команда / путь, мелко */
+  details.tool .tl { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+  details.tool .tl b { flex: none; color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; letter-spacing: .03em; }
+  details.tool .tl span { min-width: 0; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  details.tool .td { margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 0.75rem/1.4 ui-monospace, Menlo, monospace; }
+  details.tool[open] .tl span, details.tool[open] .td { white-space: normal; overflow-wrap: anywhere; }
+  details.tool.err .tl b, details.tool.err .tl span { color: var(--err); }
+  details.tool .full { display: block; width: 100%; padding: 6px 10px; border: 0; border-top: 1px solid var(--line); background: none; color: var(--accent, inherit); font-size: 0.8125rem; text-align: left; cursor: pointer; }
+  details.tool pre { margin: 0; padding: 8px 10px; border-top: 1px solid var(--line); overflow-x: auto; max-height: 50vh; font: 0.75rem/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; }
+  .ask { border: 2px solid var(--accent); border-radius: 12px; padding: 10px; background: var(--card); }
+  .ask .title { font-weight: 600; margin-bottom: 6px; }
+  .ask pre { background: var(--code); padding: 8px; border-radius: 6px; overflow-x: auto; max-height: 40vh; font: 0.75rem/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; margin: 0 0 8px; }
+  .ask .title { overflow-wrap: anywhere; }
+  .ask .title .tool { font: 0.7rem ui-monospace, Menlo, monospace; padding: 1px 6px; border-radius: 4px; background: var(--code); color: var(--muted); vertical-align: 2px; }
+  .ask > .msg { color: var(--muted); font-size: 0.85rem; margin: 0 0 8px; overflow-wrap: anywhere; }
+  .ask .diff { border: 1px solid var(--line); border-radius: 6px; max-height: 40vh; overflow-y: auto; margin: 0 0 8px; }
+  .ask .raw { margin: 0 0 8px; font-size: 0.8rem; color: var(--muted); }
+  .ask .raw pre { margin-top: 6px; }
+  .ask .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ask .row button { flex: 1; }
+  .ask.done { opacity: .5; border-color: var(--line); }
+  .ask.done .row { display: none; }
+  .ask .opt { display: block; width: 100%; text-align: left; margin: 4px 0; }
+  .ask .opt.sel { border-color: var(--accent); outline: 2px solid var(--accent); }
+  .ask .opt small { display: block; color: var(--muted); }
+  /* preview выбранного варианта: код или макет, моноширинно, со своей прокруткой */
+  .ask pre.preview { background: var(--code); padding: 8px 10px; border-radius: 8px; max-height: 50vh; overflow: auto; margin: 4px 0; white-space: pre; font-size: 13px; }
+  /* план (ExitPlanMode): маркдаун в своей прокрутке, после ответа остаётся читаемым */
+  .ask .plan { background: var(--code); padding: 8px 10px; border-radius: 8px; max-height: 60vh; overflow-y: auto; margin: 0 0 8px; }
+  .ask.done:has(.plan) { opacity: .8; }
+  .ask .plan ~ .row button { min-width: 10rem; }
+  .ask .ptitle { display: flex; align-items: center; gap: 8px; }
+  .ask .ptitle span { flex: 1; }
+  .ask .ptitle button { flex: none; min-height: 0; width: 34px; height: 34px; padding: 0; }
+  /* окно «во весь экран»: перенос строк и размер шрифта — свои, запоминаются */
+  #fullBody { --fz: 1; }
+  #fullBody .msg.text { font-size: calc(1rem * var(--fz)); }
+  #fullBody .msg.text pre, #fullBody .msg.text code, #fullBody .msg.text table { font-size: calc(0.8125rem * var(--fz)); }
+  #fullBody .msg.text pre { overflow-x: auto; }
+  #full.wrap #fullBody pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #fullWrap.on { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  /* правки к плану: тап по пункту открывает под ним поле правки */
+  #peBody .msg.text :is(h1, h2, h3, h4, h5, h6, p, li, blockquote, .code, .tbl) { cursor: pointer; border-radius: 4px; }
+  #peBody .msg.text .noted { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  #peBody .msg.text li.noted { outline: 4px solid color-mix(in srgb, var(--accent) 14%, transparent); }
+  #peBody .pnote { display: flex; gap: 6px; align-items: flex-start; margin: 4px 0 10px; cursor: auto; }
+  #peBody .pnote textarea { flex: 1; min-height: 64px; max-height: 40vh; border-color: var(--accent); background: var(--card); }
+  #peBody .pnote button { flex: none; min-height: 0; width: 34px; height: 34px; padding: 0; }
+  #peBody .hint { color: var(--muted); font-size: 0.8125rem; margin: 0 0 10px; }
+  .pefoot {
+    border-top: 1px solid var(--line); padding: 8px 12px; padding-bottom: max(8px, env(safe-area-inset-bottom));
+    display: flex; gap: 8px; align-items: flex-end;
+  }
+  .pefoot textarea { max-height: 25vh; }
+  .result { font-size: 0.75rem; color: var(--muted); text-align: center; }
+  .result .cp { min-height: 0; padding: 2px 8px; margin-left: 6px; border-radius: 6px; font-size: inherit; }
+  .result .cp.done { color: var(--ok); border-color: var(--ok); }
+  .error { color: var(--err); font-size: 0.875rem; }
+  footer {
+    border-top: 1px solid var(--line); background: var(--card); padding: 8px;
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+    padding-left: calc(8px + var(--gl)); padding-right: calc(8px + var(--gr));
+    display: flex; gap: 8px; align-items: flex-end;
+  }
+  textarea {
+    flex: 1; resize: none; border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px;
+    background: var(--bg); max-height: 40vh; min-height: 42px;
+  }
+  dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--fg); width: min(520px, calc(100vw - 32px)); padding: 16px; }
+  dialog::backdrop { background: rgba(0,0,0,.4); }
+  dialog label { display: block; font-size: 0.8125rem; color: var(--muted); margin: 10px 0 4px; }
+  dialog input, dialog select { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .sess { display: block; width: 100%; text-align: left; margin: 4px 0; }
+  .sess small { display: block; color: var(--muted); }
+  .sess.primary small { color: inherit; opacity: .8; }
+  .cwdPath { font-family: ui-monospace, monospace; font-size: 0.875rem; overflow-wrap: anywhere; }
+  .sessions { max-height: 45vh; overflow-y: auto; }
+  #newOpts { display: flex; gap: 8px; }
+  #newOpts > div { flex: 1; min-width: 0; }
+  #newOpts { margin-top: 4px; }
+  #optsNote { font-size: 0.75rem; color: var(--muted); margin: 4px 0 0; }
+  #optsApply { width: 100%; margin-top: 6px; }
+  .dirs { margin-top: 6px; }  /* без своей прокрутки: видны все папки, листается меню целиком */
+  .dirs button { display: block; width: 100%; text-align: left; margin: 3px 0; min-height: 36px; padding: 6px 10px; }
+  /* живой вывод, как в консоли */
+  .anim { animation: appear .2s ease-out; }
+  @keyframes appear { from { opacity: 0; transform: translateY(6px); } }
+  .cursor { color: var(--accent); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  #activity {
+    display: flex; gap: 8px; align-items: center; padding: 6px calc(14px + var(--gr)) 6px calc(14px + var(--gl)); font-size: 0.875rem;
+    color: var(--muted); border-top: 1px solid var(--line); background: var(--bg);
+  }
+  #activity[hidden] { display: none; }
+  /* значки спиннера из разных шрифтов разного размера — держим их в постоянной коробке, чтобы текст не дёргался */
+  #activity .glyph {
+    flex: none; display: inline-flex; align-items: center; justify-content: center; width: 1.25rem; height: 1.25rem;
+    overflow: hidden; color: var(--accent); font: 0.9375rem/1 ui-monospace, Menlo, monospace;
+  }
+  #activity .verb {
+    min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    background: linear-gradient(90deg, var(--muted) 35%, var(--fg) 50%, var(--muted) 65%) 0 0 / 300% 100%;
+    -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 2.2s linear infinite;
+  }
+  /* очередь сообщений над полем ввода */
+  #queue {
+    display: flex; flex-direction: column; gap: 6px; padding: 8px calc(10px + var(--gr)) 8px calc(10px + var(--gl));
+    border-top: 1px solid var(--line); background: var(--bg); max-height: 25vh; overflow-y: auto;
+  }
+  #queue[hidden] { display: none; }
+  #queue .qhead, .qnote { font-size: 0.75rem; color: var(--muted); }
+  /* на узком экране кнопки уходят под текст, а не сжимают его до буквы в строке */
+  .qitem { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; align-items: center; padding: 4px 4px 4px 10px; border: 1px dashed var(--accent); border-radius: 12px; background: var(--card); }
+  .qitem .qtext {
+    flex: 1 1 6rem; min-width: 0; font-size: 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .qitem .qbody { flex: 1 1 6rem; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .qitem .qbtns { flex: none; margin-left: auto; display: flex; gap: 6px; }
+  .qitem button { flex: none; min-height: 34px; padding: 4px 10px; font-size: 0.8125rem; }
+  @keyframes shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+  #activity .meta { font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .log.busy details.tool.run .tl b::before {
+    content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px; vertical-align: -1px;
+    border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .anim, .cursor, #activity .verb, .log.busy details.tool.run .tl b::before, .dot.busy, .tile.busy .ic { animation: none; }
+    #activity .verb { color: var(--fg); }
+  }
+</style>
+</head>
+<body>
+<svg style="display:none">
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M1.4 9a16 16 0 0 1 21.2 0"/><path d="M5 12.6a11 11 0 0 1 14 0"/><path d="M8.5 16a6 6 0 0 1 7 0"/><path d="M12 20h.01"/></symbol>
+  <symbol id="i-claude" viewBox="0 0 24 24"><path d="M12 3v18"/><path d="M4.2 7.5l15.6 9"/><path d="M19.8 7.5l-15.6 9"/></symbol>
+  <symbol id="i-mem" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 1.5v3M15 1.5v3M9 19.5v3M15 19.5v3M1.5 9h3M1.5 15h3M19.5 9h3M19.5 15h3"/></symbol>
+  <symbol id="i-lim" viewBox="0 0 24 24"><path d="M3.5 17a9 9 0 1 1 17 0"/><path d="M12 14l4-5"/></symbol>
+  <symbol id="i-default" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></symbol>
+  <symbol id="i-acceptEdits" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></symbol>
+  <symbol id="i-plan" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h6"/></symbol>
+  <symbol id="i-auto" viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9z"/></symbol>
+  <symbol id="i-bypassPermissions" viewBox="0 0 24 24"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></symbol>
+  <symbol id="i-git" viewBox="0 0 24 24"><path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 0 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 0 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 0 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 0 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+</svg>
+<header>
+  <button id="title" title="Переименовать диалог"><span id="titleText">Новый диалог</span><span class="pen">✎</span></button>
+  <div id="tiles">
+    <button class="tile" id="linkTile" title="Связь браузера с сервером"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg><span class="num"></span></button>
+    <button class="tile" id="claudeTile" title="Процесс Claude на сервере"><svg class="ic" aria-hidden="true"><use href="#i-claude"/></svg><span class="num"></span></button>
+    <button class="tile" id="memTile" title="Память сервера: нет данных"><svg class="ic" aria-hidden="true"><use href="#i-mem"/></svg><span class="num"></span></button>
+    <button class="tile" id="limTile" title="Лимиты подписки: нет данных"><svg class="ic" aria-hidden="true"><use href="#i-lim"/></svg><span class="num"></span></button>
+    <button class="tile plain" id="modeTile" aria-haspopup="menu" aria-expanded="false"><svg class="ic" aria-hidden="true"><use id="modeIcon" href="#i-default"/></svg></button>
+    <button class="tile plain" id="cwdTile" title="Папка не выбрана"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg><span class="num"></span></button>
+    <button class="tile plain" id="gitBtn" hidden title="Обзор изменений git"><svg class="ic" aria-hidden="true"><use href="#i-git"/></svg><span class="num"></span></button>
+    <button class="tile plain" id="menuBtn" aria-label="Меню" title="Меню"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg></button>
+  </div>
+</header>
+<nav id="tabs" aria-label="Вкладки"><div id="tabList"></div><button id="tabAdd" class="tab add" title="Новая вкладка">+</button><div id="tabCur"></div></nav>
+<main id="logs"><div id="pin" hidden><div class="txt" role="button" title="Показать сообщение целиком"></div><button class="go">↑ Перейти к сообщению</button></div></main>
+<div id="tilePop" hidden>
+  <div id="popText"></div>
+  <pre id="popLog" hidden></pre>
+  <button id="updBtn" hidden>Обновить страницу</button>
+  <button id="termBtn"><span class="ic">&gt;_</span>Терминал в этой папке</button>
+</div>
+<div id="modeMenu" role="menu" aria-label="Режим разрешений" hidden></div>
+<div id="activity" hidden><span class="glyph" id="glyph">✻</span><span class="verb" id="verb"></span><span class="meta" id="meta"></span></div>
+<div id="queue" hidden></div>
+<div id="uploads" hidden></div>
+<section id="btw" hidden aria-label="Вопрос в сторону">
+  <div class="bhead">
+    <div class="t"><b>Вопрос в сторону</b><small>не попадёт в диалог · без инструментов</small></div>
+    <button id="btwClear" title="Забыть вопросы и ответы этой ветки">Очистить</button>
+    <button id="btwClose" aria-label="Свернуть" title="Свернуть (ветка сохранится)">✕</button>
+  </div>
+  <div id="btwList"></div>
+  <div class="bfoot">
+    <textarea id="btwInput" rows="1" placeholder="Короткий вопрос, не прерывая работу…" enterkeyhint="send"></textarea>
+    <button id="btwSend" class="primary">➤</button>
+  </div>
+</section>
+<footer>
+  <button id="attach" aria-label="Прикрепить файл" title="Загрузить файл или фото в ~/incoming (можно вставить Ctrl+V или перетащить)"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:middle"><path d="M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
+  <input type="file" id="fileInput" multiple hidden>
+  <button id="btwBtn" aria-label="Вопрос в сторону" title="Вопрос в сторону (/btw): короткий вопрос, который не попадёт в диалог">?</button>
+  <textarea id="input" rows="1" placeholder="Сообщение…" enterkeyhint="send"></textarea>
+  <button id="stop" class="danger" hidden>■</button>
+  <button id="send" class="primary">➤</button>
+</footer>
+
+<dialog id="git">
+  <div class="gbar">
+    <div class="t"><b id="gitTitle">Изменения</b><small id="gitSub"></small></div>
+    <button id="gitRefresh" aria-label="Обновить" title="Обновить">↻</button>
+    <button id="gitClose" aria-label="Закрыть" title="Закрыть">✕</button>
+  </div>
+  <div class="gbody" id="gitBody"></div>
+</dialog>
+
+<dialog id="full">
+  <div class="gbar">
+    <div class="t"><b id="fullTitle"></b><small id="fullSub"></small></div>
+    <button id="fullWrap" aria-label="Перенос строк" title="Переносить длинные строки">↵</button>
+    <button id="fullSmaller" aria-label="Мельче" title="Мельче">A−</button>
+    <button id="fullBigger" aria-label="Крупнее" title="Крупнее">A+</button>
+    <button id="fullCopy" aria-label="Скопировать" title="Скопировать">⧉</button>
+    <button id="fullClose" aria-label="Закрыть" title="Закрыть">✕</button>
+  </div>
+  <div class="gbody" id="fullBody"></div>
+</dialog>
+
+<dialog id="planEdit">
+  <div class="gbar">
+    <div class="t"><b>Правки к плану</b><small id="peSub"></small></div>
+    <button id="peClose" aria-label="Закрыть" title="Закрыть, черновик сохранится">✕</button>
+  </div>
+  <div class="gbody" id="peBody"></div>
+  <div class="pefoot">
+    <textarea id="peGeneral" rows="2" placeholder="Общие замечания к плану…"></textarea>
+    <button id="peSend" class="primary">На доработку</button>
+  </div>
+</dialog>
+
+<dialog id="term">
+  <div class="gbar">
+    <div class="t"><b>Терминал</b><small id="termSub"></small></div>
+    <button id="termPaste" aria-label="Вставить" title="Вставить из буфера обмена"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:middle"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg></button>
+    <button id="termCopy" aria-label="Копировать" title="Копировать выделенное"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:middle"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+    <button id="termClose" aria-label="Закрыть" title="Закрыть (шелл продолжит работать)">✕</button>
+  </div>
+  <div id="termBody"></div>
+  <div id="keys">
+    <button data-k="esc">Esc</button><button data-k="tab">Tab</button><button data-mod="ctrl">Ctrl</button><button data-mod="alt">Alt</button>
+    <button data-k="left">←</button><button data-k="up">↑</button><button data-k="down">↓</button><button data-k="right">→</button>
+    <button data-k="^C">^C</button><button data-k="|">|</button><button data-k="~">~</button><button data-k="/">/</button><button data-k="-">-</button>
+    <button data-k="home">Home</button><button data-k="end">End</button><button data-k="pgup">PgUp</button><button data-k="pgdn">PgDn</button>
+  </div>
+</dialog>
+
+<dialog id="menu">
+  <div id="menuMain">
+    <div class="menuHead">
+      <label>Рабочая папка</label>
+      <button class="tile plain" id="settingsBtn" aria-label="Настройки" title="Настройки"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg></button>
+    </div>
+    <div id="newCwd" class="cwdPath"></div>
+    <div class="dirs" id="dirs"></div>
+    <div id="newOpts">
+      <div><label for="optModel">Модель</label><select id="optModel"></select></div>
+      <div><label for="optEffort">Усилия</label><select id="optEffort"></select></div>
+    </div>
+    <p id="optsNote"></p>
+    <button id="optsApply" hidden></button>
+    <label>Сессии в этой папке</label>
+    <button id="newSess" class="sess primary">+ Новая вкладка<small>новый диалог в этой папке</small></button>
+    <div class="sessions" id="sessions"></div>
+    <p id="tabsNote" style="font-size:0.75rem; color:var(--muted); margin:8px 0 0"></p>
+  </div>
+  <div id="menuSettings" hidden>
+    <div class="menuHead">
+      <h3>Настройки</h3>
+      <button class="tile plain" id="settingsBack" title="Назад к папкам">← Назад</button>
+    </div>
+    <label>Тема</label>
+    <button id="themeBtn"></button>
+    <label>Размер шрифта</label>
+    <div id="fontRow">
+      <button id="fontDown" aria-label="Мельче">A−</button>
+      <button id="fontVal" title="Сбросить на 100%">100%</button>
+      <button id="fontUp" aria-label="Крупнее">A+</button>
+    </div>
+    <label>Плитки в шапке</label>
+    <div id="tilesRow">
+      <button id="tilesFull" title="Значки с числами; на телефоне — два ряда по четыре">С числами</button>
+      <button id="tilesMin" title="Только значки в один ряд; числа — по тапу на плитку">Минимум</button>
+    </div>
+    <label>Push-уведомления на это устройство</label>
+    <div style="display:flex; gap:8px">
+      <button id="pushToggle" style="flex:1">Включить</button>
+      <button id="pushTest" hidden>Проверить</button>
+    </div>
+    <p id="pushNote" style="font-size:0.75rem; color:var(--muted); margin:6px 0 0"></p>
+    <label>Вход</label>
+    <button id="logout" class="danger">Выйти</button>
+  </div>
+  <button id="closeMenu" style="width:100%; margin-top:12px">Закрыть</button>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const logs = $("logs"), input = $("input");
+let ws, retry = 0, retryTimer = null, watchdog = null;
+let wsBorn = 0, synced = false, lastFrame = 0, pingSent = 0, lastPing = 0, snapBytes = 0;
+
+// Вкладки: у каждой свой диалог и свой процесс claude на сервере. Сокет на страницу один,
+// события и команды помечены id вкладки. Всё, что относится к диалогу, хранится во вкладке.
+const tabs = new Map();  // id -> вкладка
+const load = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; } };
+const store = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {} };
+// черновики переживают перезагрузку страницы, в том числе автоматическую
+const savedDrafts = load("webui_drafts", {});
+function saveDrafts() {
+  if (cur) cur.draft = input.value;
+  const d = {};
+  for (const [id, T] of tabs) if (T.draft) d[id] = T.draft;
+  store("webui_drafts", d);
+}
+let order = [], cur = null;
+let savedTab = null;
+try { savedTab = localStorage.getItem("webui_tab"); } catch (e) {}
+// открыли из push-уведомления: /?tab=<id> — сразу на ту вкладку
+const urlTab = new URLSearchParams(location.search).get("tab");
+if (urlTab) { savedTab = urlTab; history.replaceState(null, "", "/"); }
+
+function getTab(id) {
+  let T = tabs.get(id);
+  if (T) return T;
+  const box = el("div", "log");
+  box.hidden = true;
+  logs.appendChild(box);
+  T = { id, log: box, status: {}, tools: {},  // tool_use_id -> <details>
+        live: null, raf: 0, act: {}, replaying: false, pinned: true, scroll: 0, queue: [], btw: [], btwSeen: 0,
+        idleVerb: IDLE_VERBS[0], unread: false, draft: savedDrafts[id] || "", gen: null, seq: 0, nmsg: 0 };
+  // Лента сжимается, когда под ней появляется строка активности или клавиатура:
+  // если были внизу — остаёмся внизу, иначе последнее сообщение уезжает под край.
+  box.addEventListener("scroll", () => { if (!box.hidden) { T.pinned = atBottom(T); updPin(); readSoon(T); } }, { passive: true });
+  new ResizeObserver(() => { if (T.pinned) box.scrollTop = box.scrollHeight; updPin(); }).observe(box);
+  tabs.set(id, T);
+  return T;
+}
+
+// с сервера пришёл список вкладок: лишние убираем, новые заводим
+function syncTabs(ids) {
+  const was = cur ? order.indexOf(cur.id) : -1;
+  for (const [id, T] of tabs) {
+    if (!ids.includes(id)) { cancelAnimationFrame(T.raf); T.log.remove(); tabs.delete(id); termDrop(id); }
+  }
+  ids.forEach(getTab);
+  order = ids;
+  if (Object.keys(readMarks).some((id) => !ids.includes(id))) {
+    for (const id in readMarks) if (!ids.includes(id)) delete readMarks[id];
+    store("webui_read", readMarks);
+  }
+  if (cur && tabs.has(cur.id)) return renderTabs();
+  if (cur) cur = null;  // активную закрыли — соседняя
+  switchTab(savedTab && tabs.has(savedTab) ? savedTab : ids[Math.max(0, Math.min(was, ids.length - 1))]);
+  savedTab = null;
+}
+
+function switchTab(id) {
+  const T = tabs.get(id);
+  if (!T) return;
+  if (cur !== T) {
+    if (cur) { markRead(cur); cur.draft = input.value; cur.scroll = cur.log.scrollTop; cur.log.hidden = true; }
+    T.log.hidden = false;
+    T.log.scrollTop = T.pinned ? T.log.scrollHeight : T.scroll;
+    input.value = T.draft;
+    grow();
+    cur = T;
+    showUnread(T);
+    updPin();
+    renderBtw();
+  }
+  T.unread = false;
+  if (!T.gitAt || Date.now() - T.gitAt > 30000) refreshGit(T);
+  try { localStorage.setItem("webui_tab", id); } catch (e) {}
+  renderTabs();
+  renderHeader();
+}
+
+function tabTitle(T) {
+  const s = T.status;
+  return s.title || (s.session_id ? "Диалог " + s.session_id.slice(0, 8)
+    : s.cwd ? "Новый · " + (s.cwd.split("/").pop() || "/") : "Новый диалог");
+}
+
+function renderTabs() {
+  const items = order.map((id) => {
+    const T = tabs.get(id), s = T.status;
+    const b = el("button", "tab");
+    b.classList.toggle("active", T === cur);
+    b.classList.toggle("unread", T.unread);
+    b.title = tabTitle(T) + (s.cwd ? "\n" + s.cwd : "") + (T === cur ? "\nТап — переименовать" : "");
+    b.appendChild(el("span", "dot " + (linkOk ? claudeState(s)[0] : "")));
+    b.appendChild(el("span", "name", tabTitle(T)));
+    const cb = ctxBadge(T);
+    if (cb) b.appendChild(cb);
+    if (s.waiting) b.appendChild(el("span", "badge", "?")).title = "Ждёт ответа";
+    else if (T.queue.length) b.appendChild(el("span", "badge q", String(T.queue.length))).title = "Сообщений в очереди";
+    // у активной крестик справа, у остальных — слева, перед точкой
+    const x = el("span", "x", "✕");
+    x.setAttribute("role", "button");
+    x.title = "Закрыть вкладку (сессия сохранится в «Прошлых сессиях»)";
+    x.onclick = (e) => { e.stopPropagation(); closeTab(T); };
+    if (T === cur) b.appendChild(x); else b.prepend(x);
+    // справа от крестика у активной: закрыть диалог и начать новый в той же папке и вкладке
+    if (T === cur && s.session_id) {
+      const f = el("span", "x fresh", "↻");
+      f.setAttribute("role", "button");
+      f.title = "Новый чат в этой папке (текущий сохранится в «Прошлых сессиях»)";
+      f.onclick = (e) => { e.stopPropagation(); freshTab(T); };
+      b.appendChild(f);
+    }
+    b.onclick = () => T === cur ? renameTab() : switchTab(id);
+    return b;
+  });
+  const i = order.findIndex((id) => tabs.get(id) === cur);
+  $("tabCur").replaceChildren(...(i < 0 ? [] : items.splice(i, 1)));
+  $("tabList").replaceChildren(...items);
+  $("tabs").classList.toggle("solo", !items.length);
+}
+$("tabAdd").onclick = openMenu;
+
+function closeTab(T) {
+  const s = T.status;
+  if ((s.busy || s.waiting) && !confirm(`«${tabTitle(T)}» ещё работает. Остановить и закрыть вкладку?`)) return;
+  if (!send({ type: "tab_close", tab: T.id })) alert("Нет связи с сервером");
+}
+
+// та же вкладка, та же папка, пустой диалог; черновик в поле ввода остаётся
+function freshTab(T) {
+  const s = T.status;
+  const why = s.busy || s.waiting ? "ещё работает" : T.queue.length ? `в очереди ${T.queue.length} сообщ.` : "";
+  if (why && !confirm(`«${tabTitle(T)}» ${why}. Остановить и начать новый чат в этой папке?`)) return;
+  for (const q of T.queue) send({ type: "queue_remove", tab: T.id, id: q.id });
+  if (!send({ type: "new", tab: T.id, cwd: s.cwd })) alert("Нет связи с сервером");
+}
+
+// открыть диалог: пустую текущую вкладку используем под него, иначе — новая вкладка
+const tabOpen = (sid) => [...tabs.values()].some((T) => T.status.session_id === sid);
+function openSession(cwd, resume) {
+  const T = cur, s = T ? T.status : {};
+  const empty = T && !s.session_id && !s.busy && !T.log.firstChild;
+  const o = { cwd, resume, model: optModel, effort: optEffort };
+  const ok = empty ? send({ type: "new", tab: T.id, ...o }) : send({ type: "tab_new", ...o });
+  if (!ok) { alert("Нет связи с сервером"); return; }
+  $("menu").close();
+}
+
+// Вход: токен один раз уходит POST-запросом, сервер отвечает HttpOnly-cookie,
+// дальше она сама прикладывается к fetch и WebSocket. Токен в браузере не храним.
+let loggingIn = null;
+function login() {
+  return loggingIn ??= (async () => {
+    let msg = "Токен доступа (WEBUI_TOKEN):";
+    for (;;) {
+      const t = prompt(msg);
+      if (t === null) return false;
+      const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+                                            body: JSON.stringify({ token: t.trim() }) });
+      if (r.ok) return true;
+      msg = "Неверный токен. Ещё раз:";
+    }
+  })().finally(() => { loggingIn = null; });
+}
+// fetch к API: при 401 спросить токен и повторить
+async function api(url, opts) {
+  let r = await fetch(url, opts);
+  if (r.status === 401 && await login()) r = await fetch(url, opts);
+  return r;
+}
+
+// Журнал связи: последние события в localStorage, виден по тапу на плитку связи и уходит
+// в журнал сервера. Так видно, что происходило на телефоне, когда страница считала, что связи нет.
+const linkLog = load("webui_linklog", []);
+let logSentAt = load("webui_linklog_sent", 0);
+function logLink(e, note) {
+  const item = { t: Date.now(), e, on: navigator.onLine };
+  if (note !== undefined && note !== "") item.note = note;
+  linkLog.push(item);
+  linkLog.splice(0, linkLog.length - 200);
+  store("webui_linklog", linkLog);
+}
+function sendDiag() {
+  const items = linkLog.filter((i) => i.t > logSentAt).slice(-50);
+  if (!items.length || !send({ type: "diag", items })) return;
+  logSentAt = items[items.length - 1].t;
+  store("webui_linklog_sent", logSentAt);
+}
+function linkLogText() {
+  return linkLog.slice(-15).reverse().map((i) =>
+    new Date(i.t).toTimeString().slice(0, 8) + " " + i.e + (i.note !== undefined ? " · " + i.note : "") + (i.on ? "" : " · offline")).join("\n");
+}
+
+function closeSocket() {
+  clearTimeout(watchdog); watchdog = null;
+  if (ws) { ws.onopen = ws.onclose = ws.onmessage = null; try { ws.close(); } catch (e) {} }
+}
+// сторож один на все стадии: установка соединения, снимок истории, ответ на пинг
+function watch(ms, why) {
+  clearTimeout(watchdog);
+  watchdog = setTimeout(() => { logLink("dead", why); closeSocket(); retryLater(why); termKick(); }, ms);
+}
+function retryLater(why) {
+  const delay = Math.min(1000 * 2 ** retry++, 10000);
+  setLink("off", (navigator.onLine === false ? "нет сети" : why || "нет связи") + " · повтор через " + Math.round(delay / 1000) + " с");
+  retryTimer = setTimeout(connect, delay);
+}
+
+// Всегда ровно одно соединение: старое закрываем, его события игнорируем.
+// Иначе каждое сообщение приходит по всем открытым сокетам и дублируется.
+function connect(why) {
+  clearTimeout(retryTimer); retryTimer = null;
+  closeSocket();
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  // что уже есть на странице: сервер пришлёт только пропущенное
+  const seen = [...tabs.values()].filter((T) => T.gen).map((T) => `${T.id}:${T.gen}:${T.seq}`).join(",");
+  const sock = new WebSocket(`${proto}://${location.host}/ws` + (seen ? "?seen=" + encodeURIComponent(seen) : ""));
+  ws = sock;
+  wsBorn = lastFrame = Date.now(); synced = false; pingSent = 0; snapBytes = 0;
+  // почему переподключаемся — оставляем видимым, пока не появится связь
+  const note = navigator.onLine === false ? "нет сети" : typeof why === "string" ? why : retry ? "нет связи" : "";
+  setLink(note ? "off" : "wait", note ? note + " · подключение…" : "подключение…");
+  logLink("connect", typeof why === "string" ? why : "");
+  // Браузер может ждать установку соединения минутами, когда сеть молча теряет пакеты
+  // (Tailscale просыпается после сна). Обновление страницы помогало как раз потому, что открывало новый сокет.
+  // По журналу связи с телефона открытие сокета через обратный прокси занимает до ~10 с; раньше сторож рвал его на 8 с,
+  // и следующая попытка начинала TCP и TLS с клиентским сертификатом заново.
+  watch(Math.min(15000 + 2500 * retry, 25000), "соединение не открылось");
+  sock.onopen = () => { logLink("open"); watch(30000, "история не дошла"); };
+  sock.onmessage = (e) => {
+    if (sock !== ws) return;
+    lastFrame = Date.now();
+    snapBytes += e.data.length;
+    clearTimeout(watchdog); watchdog = null;
+    try {
+      const ev = JSON.parse(e.data);
+      if (legacyToken) { try { localStorage.removeItem("webui_token"); } catch (e) {} legacyToken = null; }
+      if (!synced && !linkOk) setLink("ok", "связь есть · загружаю историю");
+      if (ev.type === "pong") {
+        pingSent = 0;
+        const lag = ev.t ? fmtLag(Date.now() - ev.t) : "";
+        setLink("ok", lag === "" ? "связь есть" : "связь · " + lag, lag);
+        (ev.statuses || []).forEach(handle);
+        if (ev.mem && ev.mem.total) { mem = ev.mem; renderMem(); }
+        if (ev.limits) { limits = ev.limits; renderLimits(); }
+        if (ev.v) newVersion(ev.v);
+      } else if (ev.type === "synced") {
+        synced = true;
+        retry = 0;
+        logLink("synced", Math.round(snapBytes / 1024) + " КБ за " + (Date.now() - wsBorn) + " мс");
+        if (ev.v) newVersion(ev.v);
+        setLink("ok", "связь есть");
+        sendPresence(true);
+        flushOutbox();
+        sendDiag();
+        ping();
+      } else handle(ev);
+    } catch (err) {
+      // страница могла отстать от сервера: при следующем подключении возьмём историю целиком
+      logLink("error", String(err));
+      for (const T of tabs.values()) T.gen = null;
+    }
+    // Любой кадр доказывает, что связь есть. Считаем после обработки: снимок рисуется долго.
+    // Пинг без ответа больше 30 с — исходящий канал мёртв, даже если что-то ещё приходит.
+    if (!synced) watch(30000, "история не дошла");
+    else if (pingSent) watch(Math.max(0, Math.min(5000, pingSent + 30000 - Date.now())), "сервер не отвечает");
+  };
+  sock.onclose = (e) => {
+    if (sock !== ws) return;
+    clearTimeout(watchdog); watchdog = null;
+    logLink("close", e.code);
+    if (e.code === 4401) {
+      setLink("off", "нужен вход");
+      retryTimer = -1; login().then(() => { retry = 0; connect(); });
+      return;
+    }
+    if (!retryTimer) retryLater();
+  };
+}
+
+// Пульс связи: раз в 15 с (и сразу при возврате на вкладку) пинг на сервер.
+// Нет ответа за 5 с — сокет считаем мёртвым и переподключаемся: после сна телефона
+// или смены сети он часто числится открытым, хотя уже не работает.
+// В ответе сервер присылает свежее состояние — так видно, жив ли процесс claude.
+let linkOk = false;
+function ping(limit = 5000) {
+  if (!ws || ws.readyState !== 1 || !synced || pingSent) return;
+  pingSent = lastPing = Date.now();
+  watch(limit, "сервер не отвечает");
+  ws.send(JSON.stringify({ type: "ping", t: pingSent }));
+}
+// Телефон проснулся, появилась сеть, вернулись на вкладку. Не ждём паузы между попытками:
+// соединение из прошлого могло умереть, а его таймер и повтор заморожены вместе со страницей.
+let lastWake = 0;
+function wake(why) {
+  const now = Date.now();
+  if (now - lastWake < 500) return;  // focus и visibilitychange приходят вместе
+  lastWake = now;
+  logLink("wake", why);
+  checkUpdate();
+  if (retryTimer === -1) return;  // ждём ввода токена
+  const stuck = !ws || ws.readyState > 1 || retryTimer
+    || (ws.readyState === 0 && now - wsBorn > 8000)  // свежую попытку не перебиваем: она ещё может открыться
+    || (ws.readyState === 1 && !synced && now - lastFrame > 5000);
+  if (stuck) { retry = 0; connect(); return; }
+  if (ws.readyState === 1 && synced) { pingSent = 0; ping(3000); }
+}
+let lastTick = Date.now(), lastVisible = Date.now();
+setInterval(() => {
+  const now = Date.now(), gap = now - lastTick;
+  lastTick = now;
+  if (document.hidden) return;
+  // таймер сработал с большим опозданием: страница спала
+  if (gap > 15000) wake("пауза " + Math.round(gap / 1000) + " с");
+  else if (now - lastPing >= 15000) ping();
+  renderQueue();
+}, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  lastVisible = Date.now();
+  wake("вернулись");
+});
+addEventListener("focus", () => wake("фокус"));
+addEventListener("pageshow", (e) => { if (e.persisted) wake("страница из кэша"); });
+document.addEventListener("resume", () => wake("resume"));
+addEventListener("online", () => wake("online"));
+// Само по себе offline ещё не обрыв: под VPN браузер ошибается. Состояние плитки определяет сокет.
+addEventListener("offline", () => { logLink("offline"); ping(3000); });
+
+// Новая версия страницы на сервере. Обновляемся сами, когда это никому не мешает:
+// страница скрыта или на неё только что вернулись, нет открытых окон и загрузок.
+const PAGE_V = document.querySelector('meta[name="webui-version"]').content;
+let serverV = "";
+const updateReady = () => !!serverV && serverV !== PAGE_V && !PAGE_V.startsWith("__");
+function newVersion(v) { serverV = v; checkUpdate(); }
+function checkUpdate() {
+  if (!updateReady()) return;
+  if (popTile === $("linkTile")) renderPop();
+  let tried = null;
+  try { tried = sessionStorage.getItem("webui_reloaded"); } catch (e) {}
+  if (tried === serverV) return;  // уже пробовали: не зацикливаемся, остаётся кнопка на плитке
+  const quiet = !document.querySelector("dialog[open]") && !document.querySelector(".up:not(.ok):not(.err)") && !loggingIn;
+  if (!quiet || !(document.hidden || Date.now() - lastVisible < 5000)) return;
+  doUpdate();
+}
+async function doUpdate() {
+  logLink("update", serverV);
+  saveDrafts();
+  try { sessionStorage.setItem("webui_reloaded", serverV); } catch (e) {}
+  // service worker открывает страницу из своей копии: сначала обновим её, не дольше 10 с
+  try { await fetch("/", { cache: "no-cache", signal: AbortSignal.timeout(10000) }); } catch (e) {}
+  location.reload();
+}
+$("updBtn").onclick = doUpdate;
+
+// Плитка шапки: значок постоянный, состояние — цвет и число, текст — в подсказке и по тапу.
+let popTile = null;
+function setTile(id, cls, num, info) {
+  const t = $(id);
+  t.className = "tile " + cls;
+  t.querySelector(".num").textContent = num;
+  t.title = info;
+  t.setAttribute("aria-label", info);
+  if (popTile === t) renderPop();
+}
+function renderPop() {
+  const pop = $("tilePop");
+  $("popText").textContent = popTile.title;
+  $("termBtn").hidden = popTile.id !== "cwdTile";
+  const isLink = popTile.id === "linkTile";
+  $("popLog").hidden = !isLink;
+  if (isLink) $("popLog").textContent = linkLogText();
+  $("updBtn").hidden = !(isLink && updateReady());
+  pop.hidden = false;
+  const r = popTile.getBoundingClientRect();
+  pop.style.top = r.bottom + 6 + "px";
+  pop.style.left = Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8)) + "px";
+}
+function hidePop() { popTile = null; $("tilePop").hidden = true; }
+for (const id of ["linkTile", "claudeTile", "memTile", "limTile", "cwdTile"]) {
+  $(id).onclick = (e) => {
+    e.stopPropagation();
+    closeModeMenu();
+    if (popTile === $(id)) return hidePop();
+    popTile = $(id);
+    renderPop();
+  };
+}
+// закрыть подробности тапом мимо них (путь внутри можно выделить и скопировать)
+document.addEventListener("click", (e) => { if (popTile && !$("tilePop").contains(e.target)) hidePop(); });
+addEventListener("resize", hidePop);
+
+// Задержка на плитке не длиннее трёх цифр: от секунды — в секундах с одной десятичной.
+// На плитке только число (секунды отличаются запятой), единица — в подробностях.
+const fmtLag = (ms) => ms < 1000 ? ms + " мс" : (ms / 1000).toFixed(1).replace(".", ",") + " с";
+function setLink(state, text, lag = "") {
+  linkOk = state === "ok";
+  setTile("linkTile", state === "ok" ? "on" : state === "wait" ? "busy" : "err", state === "ok" ? lag.replace(/ (мс|с)$/, "") : state === "wait" ? "…" : "✕", text);
+  renderClaude();
+  renderMem();
+  renderTabs();
+  renderQueue();
+}
+
+// Память сервера: приходит с каждым пингом. На сервере 3.8 ГБ, каждый процесс claude ~270 МБ,
+// поэтому видно заранее, что пора закрыть вкладку. Без связи — последнее значение с пометкой.
+let mem = null;
+const gbNum = (mb) => (mb / 1024).toFixed(1).replace(".", ",");
+const gb = (mb) => gbNum(mb) + " ГБ";
+function memDetails() {
+  if (!mem) return "Память сервера: нет данных";
+  return `Свободно ${gb(mem.available)} из ${gb(mem.total)}` +
+    (mem.swap_total ? `\nСвоп занят: ${gb(mem.swap_total - mem.swap_free)} из ${gb(mem.swap_total)}` : "") +
+    `\nClaude во вкладках: ${mem.claude_procs} проц., ${mem.claude_mb} МБ` +
+    "\nЗелёный — больше 800 МБ свободно, оранжевый — меньше 800, красный — меньше 400";
+}
+function renderMem() {
+  if (!mem) return;
+  const a = mem.available, cls = a < 400 ? "err" : a < 800 ? "warn" : "on";
+  setTile("memTile", linkOk ? cls : "stale", gbNum(a), memDetails() + (linkOk ? "" : "\nНет связи: значение устарело"));
+}
+// Размер диалога: каждое сообщение заново отправляет модели весь диалог, поэтому большой
+// диалог быстро съедает лимит. Кэш живёт около часа: после перерыва весь диалог идёт по полной цене.
+const CTX_WARN = 100000, CTX_BIG = 150000, CACHE_SEC = 3600;
+const kTok = (n) => n < 1000 ? String(n) : Math.round(n / 1000) + "k";
+const ctxCold = (s) => s.ctx_at && Date.now() / 1000 - s.ctx_at > CACHE_SEC;
+function ctxDetails(s) {
+  if (!s.ctx) return "Размер диалога: пока пусто — посчитается после первого ответа";
+  const ago = s.ctx_at ? Math.floor(Date.now() / 1000 - s.ctx_at) : 0;
+  return `Размер диалога: ${Math.round(s.ctx / 1000)} тыс. токенов.` +
+    "\nКаждое сообщение отправляет весь диалог заново: это столько входных токенов за каждый шаг ответа." +
+    (ctxCold(s) ? `\nПоследний ответ был ${Math.floor(ago / 3600)} ч назад: кэш истёк, следующее сообщение обойдётся дороже обычного.` : "") +
+    "\nЗелёный — до 100 тыс., оранжевый — до 150 тыс., красный — пора начать новый диалог (попросите сводку и вставьте её в новый).";
+}
+// метка на вкладке: у активной — всегда, у остальных — только когда диалог уже большой; тап — подробности
+function ctxBadge(T) {
+  const s = T.status;
+  if (!s.ctx || (T !== cur && s.ctx <= CTX_WARN)) return null;
+  const b = el("span", "ctx " + (s.ctx > CTX_BIG ? "err" : s.ctx > CTX_WARN ? "warn" : "on"), kTok(s.ctx));
+  b.setAttribute("role", "button");
+  b.title = ctxDetails(s);
+  b.onclick = (e) => {
+    e.stopPropagation();
+    closeModeMenu();
+    popTile = b;
+    renderPop();
+  };
+  return b;
+}
+// Перед сообщением в большой диалог — спросить; согласие помним час для этой вкладки.
+function ctxConfirm(T) {
+  const s = T.status;
+  if (!s.ctx || s.ctx < CTX_BIG && !(s.ctx > CTX_WARN && ctxCold(s))) return true;
+  if (T.ctxOk && Date.now() - T.ctxOk < 3600 * 1000) return true;
+  const ok = confirm(`Диалог большой: ${Math.round(s.ctx / 1000)} тыс. токенов. Каждое сообщение отправит его целиком заново` +
+    (ctxCold(s) ? ", а кэш уже истёк — это будет дорого" : "") +
+    ".\n\nЛучше попросить сводку и продолжить в новой вкладке. Всё равно отправить?");
+  if (ok) T.ctxOk = Date.now();
+  return ok;
+}
+
+// Лимиты подписки: CLI сообщает их с каждым ответом Claude, сервер помнит последние.
+let limits = null;
+const LIM_NAMES = { five_hour: "5 часов", seven_day: "Неделя", seven_day_opus: "Неделя (Opus)", seven_day_sonnet: "Неделя (Sonnet)" };
+function limWhen(t) {
+  const d = new Date(t * 1000), now = new Date();
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + hm;
+}
+// сколько осталось до сброса: «40 мин», «2 ч 15 мин», «3 дн 4 ч»
+function limLeft(t) {
+  const m = Math.max(1, Math.ceil((t - Date.now() / 1000) / 60)), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  return d ? `${d} дн${h % 24 ? " " + (h % 24) + " ч" : ""}` : h ? `${h} ч${m % 60 ? " " + (m % 60) + " мин" : ""}` : `${m} мин`;
+}
+function renderLimits() {
+  const w = (limits && limits.windows) || {}, now = Date.now() / 1000;
+  const pct = (x) => x && x.resetsAt && x.resetsAt < now ? 0 : Math.round(((x && x.utilization) || 0) * 100);
+  const lines = Object.entries(w).map(([k, x]) =>
+    `${LIM_NAMES[k] || k}: ${x.resetsAt && x.resetsAt < now ? "окно уже сброшено" : pct(x) + "%"}` +
+    (x.status === "rejected" ? " — ИСЧЕРПАН" : "") + (x.resetsAt && x.resetsAt > now ? `, сброс ${limWhen(x.resetsAt)} (через ${limLeft(x.resetsAt)})` : ""));
+  if (!lines.length) return setTile("limTile", "plain", "", "Лимиты подписки: нет данных — появятся после первого ответа Claude");
+  const worst = Math.max(...Object.values(w).map(pct));
+  const hit = Object.values(w).some((x) => x.status === "rejected" && !(x.resetsAt < now));
+  const ago = Math.floor((now - (limits.at || now)) / 60);
+  setTile("limTile", hit || worst >= 90 ? "err" : worst >= 70 ? "warn" : "on", pct(w.five_hour) + "%",
+    "Лимиты подписки\n" + lines.join("\n") +
+    `\nДанные с последнего ответа Claude (${ago < 1 ? "только что" : ago + " мин назад"}).` +
+    "\nНа плитке — 5-часовое окно. Оранжевый — от 70%, красный — от 90%.");
+}
+setInterval(renderLimits, 60000);
+
+// состояние процесса claude на сервере: [класс точки, текст, плохо ли]
+function claudeState(s) {
+  return !("busy" in s) ? ["", "Claude: —", false]
+    : s.busy ? ["busy", "Claude работает", false]
+    : s.crashed || (s.connected && s.alive === false) ? ["err", "Claude упал", true]
+    : s.connected ? ["on", "Claude готов", false]
+    : ["", "Claude не запущен", false];
+}
+// в шапке — процесс активной вкладки; без связи — последнее известное с пометкой
+function renderClaude() {
+  const s = cur ? cur.status : {};
+  const [cls, text, bad] = claudeState(s);
+  const hint = (s.connected && !bad ? "" : "\nЗапустится при отправке сообщения") + ("busy" in s ? "\n" + optsText(s) : "");
+  setTile("claudeTile", (linkOk ? cls : "stale"), bad && linkOk ? "!" : "", (linkOk ? text : text + " (было)") + hint);
+}
+
+// Модель и усилия: выбор для новых вкладок и открываемых сессий запоминается в браузере.
+// Список моделей присылает сервер (его отдаёт сам CLI), у каждой — свои допустимые уровни усилий.
+const EFFORT_NAMES = { low: "низкие", medium: "средние", high: "высокие", xhigh: "очень высокие", max: "максимум" };
+let models = [], optModel = load("webui_new_model", ""), optEffort = load("webui_new_effort", "");
+const modelOf = (v) => models.find((m) => m.value === (v || "default"));
+// у «default» в описании первым идёт настоящая модель: «Opus 5.5 · Best for…»
+function defaultName() {
+  const d = modelOf("default"), real = d && d.description && d.description.includes(" · ") ? d.description.split(" · ")[0] : "";
+  return "по умолчанию" + (real ? ` (${real})` : "");
+}
+const modelName = (v) => { if (!v) return defaultName(); const m = modelOf(v); return m ? m.displayName : v; };
+// «Оценка: простая / сложная» в начале ответа (правило §1 AGENTS.md) → предлагаемые модель и усилия
+const ESTIMATE_OPTS = { "простая": { model: "sonnet", effort: "medium" }, "сложная": { model: "opus", effort: "high" } };
+const ESTIMATE_RE = /^[\s*_>]*Оценка:\s*(простая|сложная)/im;
+function optsText(s) {
+  return "Модель: " + modelName(s.model) + " · усилия: " + (EFFORT_NAMES[s.effort] || "по умолчанию");
+}
+
+const MODE_NAMES = { default: "Спрашивать", acceptEdits: "Правки без вопросов", plan: "План",
+                     auto: "Авто", bypassPermissions: "Без проверок" };
+// цвет плитки режима: чем меньше вопросов задаёт Claude, тем заметнее
+const MODE_TILE = { default: "plain", acceptEdits: "warn", plan: "plain", auto: "warn", bypassPermissions: "err" };
+const MODE_HINTS = { default: "Спрашивает перед правками и командами",
+                     acceptEdits: "Файлы правит сам, команды — с вопросом",
+                     plan: "Только читает и составляет план, ничего не меняет",
+                     auto: "Сам решает, что безопасно, о рискованном спрашивает",
+                     bypassPermissions: "Ничего не спрашивает — делает всё сам" };
+let modes = Object.keys(MODE_NAMES), modeCur = "default";
+const modeIc = (m) => "#i-" + (m in MODE_TILE ? m : "default");
+function renderMode() {
+  const m = modeCur;
+  $("modeTile").className = "tile " + (MODE_TILE[m] || "plain");
+  $("modeIcon").setAttribute("href", modeIc(m));
+  $("modeTile").title = "Режим: " + (MODE_NAMES[m] || m);
+  $("modeTile").setAttribute("aria-label", $("modeTile").title);
+  for (const b of $("modeMenu").children) b.setAttribute("aria-checked", b.dataset.mode === m);
+}
+function buildModeMenu() {
+  $("modeMenu").replaceChildren(...modes.map((m) => {
+    const b = document.createElement("button");
+    b.dataset.mode = m;
+    b.className = MODE_TILE[m] || "plain";
+    b.setAttribute("role", "menuitemradio");
+    b.innerHTML = '<svg class="ic" aria-hidden="true"><use/></svg><span class="t"><b></b><small></small></span><span class="chk">✓</span>';
+    b.querySelector("use").setAttribute("href", modeIc(m));
+    b.querySelector("b").textContent = MODE_NAMES[m] || m;
+    b.querySelector("small").textContent = MODE_HINTS[m] || "";
+    b.onclick = () => {
+      closeModeMenu();
+      if (m === modeCur) return;
+      modeCur = m;
+      renderMode();
+      if (cur) send({ type: "mode", tab: cur.id, mode: m });
+    };
+    return b;
+  }));
+  renderMode();
+}
+function openModeMenu() {
+  hidePop();
+  const menu = $("modeMenu"), r = $("modeTile").getBoundingClientRect();
+  menu.hidden = false;
+  $("modeTile").setAttribute("aria-expanded", "true");
+  menu.style.top = r.bottom + 6 + "px";
+  // на маленьком экране с крупным шрифтом список длиннее экрана — прокручивается внутри
+  menu.style.maxHeight = innerHeight - r.bottom - 14 + "px";
+  menu.style.left = Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8)) + "px";
+  (menu.querySelector('[aria-checked="true"]') || menu.firstElementChild)?.focus();
+}
+function closeModeMenu() {
+  $("modeMenu").hidden = true;
+  $("modeTile").setAttribute("aria-expanded", "false");
+}
+$("modeTile").onclick = (e) => {
+  e.stopPropagation();
+  $("modeMenu").hidden ? openModeMenu() : closeModeMenu();
+};
+document.addEventListener("click", (e) => {
+  if (!$("modeMenu").hidden && !$("modeMenu").contains(e.target)) closeModeMenu();
+});
+addEventListener("resize", closeModeMenu);
+// стрелки ходят по пунктам, Escape закрывает
+$("modeMenu").addEventListener("keydown", (e) => {
+  const items = [...$("modeMenu").children], i = items.indexOf(document.activeElement);
+  if (e.key === "Escape") { closeModeMenu(); $("modeTile").focus(); }
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+  }
+});
+buildModeMenu();
+
+function renderTitle() {
+  const t = cur ? tabTitle(cur) : "Новый диалог";
+  $("titleText").textContent = t;
+  document.title = t + " — Claude";
+}
+// шапка показывает активную вкладку
+function renderHeader() {
+  const s = cur ? cur.status : {};
+  renderActivity();
+  renderClaude();
+  renderTitle();
+  setTile("cwdTile", "plain", "", s.cwd ? s.cwd + (s.session_id ? "\nСессия " + s.session_id.slice(0, 8) : "") : "Папка не выбрана");
+  $("stop").hidden = !s.busy;
+  if (s.mode && $("modeMenu").hidden) modeCur = s.mode;
+  renderMode();
+  // пока Claude отвечает, отправленное встаёт в очередь — подсказываем это заранее
+  input.placeholder = s.busy ? "Сообщение (встанет в очередь)…" : "Сообщение…";
+  renderGitBtn();
+  $("send").title = s.busy ? "В очередь: уйдёт, когда Claude закончит ответ" : "Отправить";
+  renderQueue();
+}
+
+// Очередь активной вкладки. Пока Claude отвечает, сообщения ждут на сервере и уходят по одному
+// после ответа. «Сейчас» прерывает ответ и отправляет это сообщение; после ■ очередь на паузе.
+// Сообщения, которые сервер ещё не подтвердил. Текст считается отправленным только после ack:
+// сокет может числиться открытым, хотя уже мёртв, и тогда сообщение исчезло бы молча.
+// Повтор безопасен: сервер выполняет сообщение с тем же cid один раз.
+const OUTBOX_STALE = 10 * 60 * 1000;  // дольше автоматически не шлём: оператор мог об этом уже забыть
+const outbox = load("webui_outbox", []);
+const pendingAnswers = new Map();  // ответы на карточки: только пока страница открыта
+function saveOutbox() { store("webui_outbox", outbox); }
+function sendItem(m) { return send({ type: "prompt", tab: m.tab, text: m.text, cid: m.cid }); }
+function outboxDrop(m) {
+  const i = outbox.indexOf(m);
+  if (i >= 0) { outbox.splice(i, 1); saveOutbox(); }
+  renderQueue();
+}
+function flushOutbox() {
+  for (const m of [...outbox]) {
+    if (!tabs.has(m.tab)) {
+      // вкладку закрыли: возвращаем текст в поле ввода
+      input.value = input.value.trim() ? m.text + "\n" + input.value : m.text;
+      grow(); saveDrafts();
+      outboxDrop(m);
+      continue;
+    }
+    if (m.state) continue;
+    if (Date.now() - m.t > OUTBOX_STALE) { m.state = "stale"; logLink("stale", m.cid); continue; }
+    sendItem(m);
+  }
+  saveOutbox();
+  for (const [key, a] of pendingAnswers) {
+    const T = tabs.get(a.msg.tab);
+    // Номера запросов начинаются заново после перезапуска: устаревший ответ не должен разрешить чужой запрос
+    if (!T || T.gen !== a.gen || Date.now() - a.t > OUTBOX_STALE) { pendingAnswers.delete(key); continue; }
+    send(a.msg);
+  }
+  renderQueue();
+}
+function outboxRow(m) {
+  const row = el("div", "qitem");
+  const body = row.appendChild(el("div", "qbody"));
+  body.appendChild(el("span", "qtext", m.text));
+  const label = m.state === "stale" ? "Ждало больше 10 мин, само не уйдёт"
+    : m.state === "failed" ? "Не отправлено: " + (m.err || "ошибка")
+    : linkOk ? "⏳ отправляется" : "⏳ ждёт связи";
+  body.appendChild(el("span", "qnote", label));
+  const btns = row.appendChild(el("div", "qbtns"));
+  if (m.state) {
+    const again = el("button", "primary", "Отправить");
+    again.onclick = () => {
+      m.state = null; m.err = ""; m.t = Date.now();
+      saveOutbox();
+      if (sendItem(m)) ping(); else wake("отправка");
+      renderQueue();
+    };
+    btns.appendChild(again);
+  }
+  const edit = el("button", "", "Изменить");
+  edit.title = "Убрать из отправки и вернуть в поле ввода";
+  edit.onclick = () => {
+    input.value = input.value.trim() ? m.text + "\n" + input.value : m.text;
+    grow(); saveDrafts(); input.focus();
+    outboxDrop(m);
+  };
+  const del = el("button", "danger", "✕");
+  del.title = "Отменить сообщение";
+  del.onclick = () => outboxDrop(m);
+  btns.append(edit, del);
+  return row;
+}
+// ответ на карточку разрешения или вопроса: повторяем после переподключения, пока сервер не отметит запрос решённым
+function sendAnswer(T, card, msg) {
+  const key = T.id + ":" + msg.id;
+  pendingAnswers.set(key, { msg, gen: T.gen, t: Date.now() });
+  if (send(msg)) { ping(); return; }
+  if (!card.querySelector(".qnote")) card.appendChild(el("div", "qnote", "⏳ ответ уйдёт, когда появится связь"));
+  wake("ответ");
+}
+
+function renderQueue() {
+  const box = $("queue"), items = cur ? cur.queue : [];
+  // чтобы не мигать, только что отправленное показываем, если подтверждение задержалось
+  const waiting = cur ? outbox.filter((m) => m.tab === cur.id && (m.state || !linkOk || Date.now() - m.t > 1500)) : [];
+  box.hidden = !items.length && !waiting.length;
+  if (box.hidden) return box.replaceChildren();
+  const busy = !!cur.status.busy, T = cur;
+  const head = el("div", "qhead", busy
+    ? `В очереди: ${items.length}. Уйдёт Claude, когда он закончит текущий ответ`
+    : `Не отправлено: ${items.length}. Очередь на паузе: ответ остановлен или сервер перезапускался`);
+  box.replaceChildren(...waiting.map(outboxRow), ...(items.length ? [head] : []), ...items.map((q) => {
+    const row = el("div", "qitem");
+    row.appendChild(el("span", "qtext", q.text));
+    const now = el("button", "primary", busy ? "Сейчас" : "Отправить");
+    now.title = busy ? "Прервать текущий ответ и отправить это сообщение" : "Отправить";
+    now.onclick = () => send({ type: "queue_now", tab: T.id, id: q.id });
+    const edit = el("button", "", "Изменить");
+    edit.title = "Убрать из очереди и вернуть в поле ввода";
+    edit.onclick = () => {
+      if (!send({ type: "queue_remove", tab: T.id, id: q.id })) return alert("Нет связи с сервером");
+      input.value = input.value.trim() ? q.text + "\n" + input.value : q.text;
+      grow(); input.focus();
+    };
+    const del = el("button", "danger", "✕");
+    del.title = "Отменить сообщение";
+    del.onclick = () => send({ type: "queue_remove", tab: T.id, id: q.id });
+    row.appendChild(el("div", "qbtns")).append(now, edit, del);
+    return row;
+  }));
+}
+function renameTab() {
+  if (!cur) return;
+  const t = prompt("Название диалога:", cur.status.title || "");
+  if (t && t.trim() && !send({ type: "rename", tab: cur.id, title: t.trim() })) alert("Нет связи с сервером");
+}
+$("title").onclick = renameTab;
+
+// тема: кнопка переключает день/ночь, выбор запоминается в браузере
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+const isDark = () => (document.documentElement.dataset.theme || (darkQuery.matches ? "dark" : "light")) === "dark";
+function renderTheme() {
+  $("themeBtn").textContent = isDark() ? "☀ Дневная тема" : "☾ Ночная тема";
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue("--card").trim();
+}
+$("themeBtn").onclick = () => {
+  const t = isDark() ? "light" : "dark";
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem("webui_theme", t); } catch (e) {}
+  renderTheme();
+};
+darkQuery.addEventListener("change", renderTheme);
+
+// размер шрифта: A− / A+ шагами, тап по проценту — сброс; запоминается в браузере
+const FONT_STEPS = [80, 90, 100, 110, 125, 140, 160, 180];
+const fontNow = () => parseFloat(document.documentElement.style.fontSize) || 100;
+function setFont(f) {
+  document.documentElement.style.fontSize = f === 100 ? "" : f + "%";
+  try { f === 100 ? localStorage.removeItem("webui_font") : localStorage.setItem("webui_font", f); } catch (e) {}
+  renderFont();
+}
+function renderFont() {
+  const f = fontNow();
+  $("fontVal").textContent = f + "%";
+  $("fontDown").disabled = f <= FONT_STEPS[0];
+  $("fontUp").disabled = f >= FONT_STEPS.at(-1);
+}
+$("fontDown").onclick = () => setFont([...FONT_STEPS].reverse().find((s) => s < fontNow()) ?? FONT_STEPS[0]);
+$("fontUp").onclick = () => setFont(FONT_STEPS.find((s) => s > fontNow()) ?? FONT_STEPS.at(-1));
+$("fontVal").onclick = () => setFont(100);
+
+// вид плиток шапки: с числами (по умолчанию) или минимум — только значки; запоминается в браузере
+function setTiles(min) {
+  if (min) document.documentElement.dataset.tiles = "min"; else delete document.documentElement.dataset.tiles;
+  try { min ? localStorage.setItem("webui_tiles", "min") : localStorage.removeItem("webui_tiles"); } catch (e) {}
+  hidePop();
+  renderTilesMode();
+}
+function renderTilesMode() {
+  const min = document.documentElement.dataset.tiles === "min";
+  $("tilesFull").setAttribute("aria-pressed", !min);
+  $("tilesMin").setAttribute("aria-pressed", min);
+}
+$("tilesFull").onclick = () => setTiles(false);
+$("tilesMin").onclick = () => setTiles(true);
+renderTheme();
+renderFont();
+renderTilesMode();
+
+function send(obj) {
+  if (ws && ws.readyState === 1) { ws.send(JSON.stringify(obj)); return true; }
+  return false;
+}
+
+// у скрытой вкладки размеров нет — для неё верим запомненному
+const atBottom = (T) => T.log.hidden ? T.pinned : T.log.scrollHeight - T.log.scrollTop - T.log.clientHeight < 80;
+function add(T, node) {
+  const stick = atBottom(T);
+  if (!T.replaying && !calm.matches && T === cur) node.classList.add("anim");
+  if (stampSeq) node.dataset.seq = stampSeq;
+  if (node.matches(".msg.user, .msg.text")) node.dataset.n = ++T.nmsg;
+  T.log.appendChild(node);
+  if (stick) T.log.scrollTop = T.log.scrollHeight;
+  readSoon(T);
+  return node;
+}
+// Прочитанное: по каждой вкладке помним последнее сообщение, которое целиком побывало на экране.
+// Вернулись на страницу или вкладку, а лента была внизу — показываем первое непрочитанное с его начала.
+// seq точен, пока жив сервер (тот же gen). После перезапуска сервера история собирается из файла
+// сессии и номера сдвигаются — тогда ищем последнее прочитанное сообщение по номеру и началу текста.
+const readMarks = load("webui_read", {});
+let stampSeq = 0;  // seq события, которое сейчас разбирает handle(): им помечаем новые элементы ленты
+const msgKey = (e) => e.textContent.replace("▍", "").replace(/\s+/g, " ").trim().slice(0, 80);
+function readSoon(T) {
+  if (T !== cur || document.hidden) return;
+  clearTimeout(T.readTimer);
+  T.readTimer = setTimeout(() => markRead(T), 300);
+}
+function markRead(T) {
+  if (T !== cur || T.log.hidden || T.replaying || document.hidden) return;
+  const bottom = T.log.getBoundingClientRect().bottom + 4;
+  let last = null;
+  for (let e = T.log.lastElementChild; e; e = e.previousElementSibling)
+    if (e.dataset.seq && e.getBoundingClientRect().bottom <= bottom) { last = e; break; }
+  if (!last) return;
+  const seq = +last.dataset.seq, old = readMarks[T.id];
+  if (old && old.gen === T.gen && old.seq >= seq) return;
+  let a = last;
+  while (a && !a.dataset.n) a = a.previousElementSibling;
+  readMarks[T.id] = { gen: T.gen, seq, n: a ? +a.dataset.n : 0, key: a ? msgKey(a) : "" };
+  store("webui_read", readMarks);
+}
+function firstUnread(T) {
+  const m = readMarks[T.id];
+  if (!m) return null;
+  const items = [...T.log.children];
+  if (m.gen === T.gen) return items.find((e) => +e.dataset.seq > m.seq) || null;
+  if (!m.key) return null;
+  let best = null;
+  for (const e of items)
+    if (e.dataset.n && msgKey(e).startsWith(m.key) &&
+        (!best || Math.abs(e.dataset.n - m.n) < Math.abs(best.dataset.n - m.n))) best = e;
+  return best && best.nextElementSibling;
+}
+function showUnread(T) {
+  if (T !== cur || !T.pinned || T.log.hidden) return;  // читал где-то выше — его место не трогаем
+  const u = firstUnread(T);
+  if (!u) return;
+  const box = T.log.getBoundingClientRect(), top = u.getBoundingClientRect().top;
+  if (top >= box.top && top < box.bottom - 40) return;  // начало уже на экране
+  T.log.scrollTop += top - box.top - 8;
+  T.pinned = atBottom(T);
+  updPin();
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && cur) showUnread(cur); });
+// плашка #pin: показываем последнее сообщение пользователя, пока оно целиком выше видимой части ленты.
+// Тап по тексту разворачивает его целиком, «Перейти к сообщению» прокручивает ленту к нему.
+function updPin() {
+  const pin = $("pin"), txt = pin.firstChild, T = cur, u = T && T.lastUser;
+  const show = !!(u && u.isConnected && !T.log.hidden &&
+                  u.getBoundingClientRect().bottom <= T.log.getBoundingClientRect().top + 4);
+  if (show && txt.textContent !== u.textContent) { txt.textContent = u.textContent; pin.classList.remove("open"); }
+  if (!show) pin.classList.remove("open");
+  pin.hidden = !show;
+}
+$("pin").firstChild.addEventListener("click", () => {
+  if (String(getSelection())) return;  // выделяли текст, а не тапали
+  const pin = $("pin");
+  pin.classList.toggle("open");
+  pin.firstChild.scrollTop = 0;
+});
+$("pin").lastChild.addEventListener("click", () => {
+  const u = cur && cur.lastUser;
+  if (u && u.isConnected) u.scrollIntoView({ block: "start", behavior: calm.matches ? "auto" : "smooth" });
+});
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// Маркдаун: заголовки, списки, цитаты, таблицы, код, ссылки, картинки, **жирный**, *курсив*, ~~зачёркнутый~~.
+// Только через DOM (без innerHTML): текст модели и вывод инструментов не могут внедрить HTML.
+// Работает и на недописанном тексте: незакрытый ``` считается блоком кода до конца.
+function renderText(text) {
+  const div = el("div", "msg text");
+  mdBlocks(text.split("\n"), div);
+  return div;
+}
+
+const MD_FENCE = /^\s*(`{3,}|~{3,})/;
+const MD_LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+const MD_HR = /^\s*([-*_])(\s*\1){2,}\s*$/;
+const MD_HEAD = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const MD_TSEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const indentOf = (l) => l.match(/^\s*/)[0].length;
+const isTable = (lines, i) => lines[i].includes("|") && i + 1 < lines.length && MD_TSEP.test(lines[i + 1]) && lines[i + 1].includes("-");
+const isBlockStart = (lines, i) => {
+  const l = lines[i];
+  return MD_FENCE.test(l) || MD_HEAD.test(l) || MD_HR.test(l) || MD_LIST.test(l) || /^\s*>/.test(l) || isTable(lines, i);
+};
+
+function mdBlocks(lines, out) {
+  let i = 0, m;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    if ((m = line.match(MD_FENCE))) {
+      const body = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) body.push(lines[i]);
+      i++;
+      const box = el("div", "code"), pre = el("pre"), btn = el("button", "copy", "⧉");
+      btn.type = "button";
+      btn.title = "Скопировать";
+      pre.appendChild(el("code", "", body.join("\n")));
+      box.append(btn, pre);
+      // «во весь экран» — только у блоков, которые не помещаются: длинных или с широкими строками
+      if (body.length > 6 || body.some((l) => l.length > 40)) {
+        const fs = el("button", "fs", "⤢");
+        fs.type = "button";
+        fs.title = "Во весь экран";
+        box.dataset.lang = line.replace(MD_FENCE, "").trim().split(/\s/)[0];
+        box.classList.add("big");
+        box.insertBefore(fs, pre);
+      }
+      out.appendChild(box);
+    } else if ((m = line.match(MD_HEAD))) {
+      const h = el("h" + m[1].length);
+      mdInline(m[2], h);
+      out.appendChild(h);
+      i++;
+    } else if (MD_HR.test(line)) {
+      out.appendChild(el("hr"));
+      i++;
+    } else if (/^\s*>/.test(line)) {
+      const body = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) body.push(lines[i].replace(/^\s*> ?/, ""));
+      const q = el("blockquote");
+      mdBlocks(body, q);
+      out.appendChild(q);
+    } else if (MD_LIST.test(line)) {
+      i = mdList(lines, i, out);
+    } else if (isTable(lines, i)) {
+      i = mdTable(lines, i, out);
+    } else {
+      const body = [line];
+      for (i++; i < lines.length && lines[i].trim() && !isBlockStart(lines, i); i++) body.push(lines[i]);
+      const p = el("p");
+      mdInline(body.join("\n"), p);
+      out.appendChild(p);
+    }
+  }
+}
+
+function mdList(lines, i, out) {
+  const first = lines[i].match(MD_LIST);
+  const ind = first[1].length, ordered = /\d/.test(first[2]);
+  const list = el(ordered ? "ol" : "ul");
+  if (ordered && parseInt(first[2]) !== 1) list.start = parseInt(first[2]);
+  let m;
+  while (i < lines.length && (m = lines[i].match(MD_LIST)) && m[1].length >= ind && m[1].length < ind + 2
+         && /\d/.test(m[2]) === ordered) {
+    const col = m[0].length - m[3].length;  // с какой колонки начинается текст пункта
+    const body = [m[3]];
+    for (i++; i < lines.length; i++) {
+      const l = lines[i];
+      if (!l.trim()) {
+        // пустая строка внутри пункта, если дальше идёт его продолжение с отступом
+        let j = i;
+        while (j < lines.length && !lines[j].trim()) j++;
+        if (j < lines.length && indentOf(lines[j]) > ind) { body.push(""); continue; }
+        break;
+      }
+      if (indentOf(l) > ind) body.push(l.slice(Math.min(indentOf(l), col)));
+      else break;
+    }
+    const li = el("li");
+    mdBlocks(body, li);
+    list.appendChild(li);
+  }
+  out.appendChild(list);
+  return i;
+}
+
+function mdTable(lines, i, out) {
+  const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  const align = cells(lines[i + 1]).map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : "");
+  const table = el("table");
+  const row = (l, tag) => {
+    const tr = el("tr");
+    cells(l).forEach((c, k) => {
+      const td = el(tag);
+      if (align[k]) td.style.textAlign = align[k];
+      mdInline(c, td);
+      tr.appendChild(td);
+    });
+    return tr;
+  };
+  table.appendChild(el("thead")).appendChild(row(lines[i], "th"));
+  const tbody = table.appendChild(el("tbody"));
+  for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) tbody.appendChild(row(lines[i], "td"));
+  out.appendChild(el("div", "tbl")).appendChild(table);
+  if (tbody.rows.length > 8 || align.length > 3) {
+    const fs = el("button", "fs tblfs", "⤢ Во весь экран");
+    fs.type = "button";
+    out.appendChild(fs);
+  }
+  return i;
+}
+
+const MD_INLINE = new RegExp([
+  /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/,                    // 1,2 `код`
+  /\[([^\]\n]+)\]\(([^)\s]+)\)/,                           // 3,4 [текст](ссылка)
+  /(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"*_`])/,           // 5 голая ссылка
+  /\*\*(?=\S)([\s\S]*?\S)\*\*/,                            // 6 **жирный**
+  /(?<![\w])__(?=\S)([\s\S]*?\S)__(?![\w])/,               // 7 __жирный__
+  /~~(?=\S)([\s\S]*?\S)~~/,                                // 8 ~~зачёркнутый~~
+  /\*(?=[^\s*])([\s\S]*?[^\s*])\*/,                        // 9 *курсив*
+  /(?<![\w])_(?=[^\s_])([\s\S]*?[^\s_])_(?![\w])/,         // 10 _курсив_ (snake_case не трогаем)
+  /!\[([^\]\n]*)\]\(([^)\s]+)\)/,                          // 11,12 ![подпись](/путь/на/сервере.png)
+].map((r) => r.source).join("|"), "g");
+
+function mdText(text, out) {
+  text.split("\n").forEach((part, k) => {
+    if (k) out.appendChild(el("br"));
+    if (part) out.appendChild(document.createTextNode(part));
+  });
+}
+// Только файлы с сервера. Внешние адреса не грузим: запрос картинки сам по себе
+// унёс бы данные из URL, если модель подбили (например, текстом страницы) вписать их туда.
+function mdImage(alt, path) {
+  const url = "/api/image?path=" + encodeURIComponent(path);
+  const a = el("a"), img = el("img");
+  a.href = url; a.target = "_blank"; a.rel = "noopener";
+  img.src = url; img.alt = alt; img.title = alt || path;
+  img.addEventListener("load", () => {
+    // картинка выросла из нулевой высоты: если лента была внизу, остаёмся внизу
+    const T = [...tabs.values()].find((t) => t.log.contains(img));
+    if (T && T.log.scrollHeight - T.log.scrollTop - T.log.clientHeight - img.height < 80) T.log.scrollTop = T.log.scrollHeight;
+  });
+  img.addEventListener("error", () => a.replaceWith(document.createTextNode(`🖼 не удалось показать ${path}`)));
+  a.appendChild(img);
+  return a;
+}
+function mdInline(text, out) {
+  let last = 0, m;
+  const re = new RegExp(MD_INLINE);
+  while ((m = re.exec(text))) {
+    mdText(text.slice(last, m.index), out);
+    last = re.lastIndex;
+    let node;
+    if (m[2] !== undefined) node = el("code", "", m[2]);
+    else if (m[12] !== undefined) {
+      if (m[12].startsWith("/")) node = mdImage(m[11], m[12]);
+      else if (/^https?:/i.test(m[12])) {
+        node = el("a", "", m[11] || m[12]);
+        node.href = m[12]; node.target = "_blank"; node.rel = "noopener noreferrer";
+      } else { mdText(m[0], out); continue; }
+    } else if (m[3] !== undefined || m[5] !== undefined) {
+      const href = m[4] ?? m[5];
+      if (!/^(https?:|mailto:)/i.test(href)) { mdText(m[0], out); continue; }
+      node = el("a");
+      node.href = href; node.target = "_blank"; node.rel = "noopener noreferrer";
+      m[3] !== undefined ? mdInline(m[3], node) : node.appendChild(document.createTextNode(href));
+    } else {
+      const [tag, inner] = m[6] !== undefined ? ["strong", m[6]] : m[7] !== undefined ? ["strong", m[7]]
+        : m[8] !== undefined ? ["del", m[8]] : ["em", m[9] ?? m[10]];
+      node = el(tag);
+      mdInline(inner, node);
+    }
+    out.appendChild(node);
+  }
+  mdText(text.slice(last), out);
+}
+
+// --- живой вывод: текст печатается по мере прихода, внизу строка «✻ Думаю… (12 с)» ---
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+// у вкладки: replaying — между reset и status приходит история, её не анимируем;
+// live — недописанный ответ: {el, target, shown, final}
+
+function liveStart(T, text, instant) {
+  T.live = { el: el("div", "msg text live"), target: text, shown: instant ? text.length : 0, final: false };
+  add(T, T.live.el);
+  paintLive(T);
+}
+function paintLive(T) {
+  const live = T.live, stick = atBottom(T);
+  // перерисовка идёт на каждый кадр: уже показанные картинки переносим, иначе они мигают и грузятся заново
+  const shown = new Map([...live.el.querySelectorAll("img")].map((i) => [i.src, i]));
+  const fresh = renderText(live.target.slice(0, live.shown));
+  fresh.querySelectorAll("img").forEach((i) => { const old = shown.get(i.src); if (old) i.replaceWith(old); });
+  live.el.replaceChildren(...fresh.childNodes);
+  // курсор — в конец последней строки, а не отдельным блоком под ней
+  if (live.el.classList.contains("live")) {
+    let at = live.el;
+    while (at.lastElementChild && (/^(P|UL|OL|LI|BLOCKQUOTE|H[1-6]|PRE)$/.test(at.lastElementChild.tagName) ||
+                                   at.lastElementChild.classList.contains("code"))) at = at.lastElementChild;
+    if (at.tagName === "PRE" && at.firstChild) at = at.firstChild;
+    at.appendChild(el("span", "cursor", "▍"));
+  }
+  if (stick) T.log.scrollTop = T.log.scrollHeight;
+}
+function liveTick(T) {
+  T.raf = 0;
+  const live = T.live;
+  if (!live) return;
+  const left = live.target.length - live.shown;
+  if (left > 0) {
+    // догоняем буфер примерно за 6 кадров: ровная печать без отставания на длинных кусках;
+    // у фоновой вкладки печатать некому — сразу целиком
+    let n = calm.matches || T !== cur ? live.target.length : live.shown + Math.max(1, Math.ceil(left / 6));
+    const c = live.target.charCodeAt(n - 1);
+    if (c >= 0xd800 && c <= 0xdbff) n++;  // не резать эмодзи пополам
+    live.shown = Math.min(n, live.target.length);
+    paintLive(T);
+  }
+  if (live.shown < live.target.length) T.raf = requestAnimationFrame(() => liveTick(T));
+  else if (live.final) { live.el.classList.remove("live"); paintLive(T); T.live = null; }
+}
+function liveKick(T) { if (!T.raf) T.raf = requestAnimationFrame(() => liveTick(T)); }
+function liveFlush(T) {
+  if (!T.live) return;
+  T.live.shown = T.live.target.length;
+  T.live.el.classList.remove("live");
+  paintLive(T);
+  T.live = null;
+}
+function liveDelta(T, text) {
+  if (!T.live || T.live.final) { liveFlush(T); liveStart(T, text, false); } else T.live.target += text;
+  liveKick(T);
+}
+// пришёл целый текстовый блок: допечатываем им живой ответ, а не добавляем второй раз
+function liveFinal(T, text) {
+  const live = T.live;
+  if (!live || live.final) { liveFlush(T); add(T, renderText(text)); return; }
+  const rest = live.target.startsWith(text) ? live.target.slice(text.length) : "";
+  live.el.dataset.seq = stampSeq;  // блок дописан: считаем его прочитанным, только когда увидят целиком
+  live.target = text;
+  live.shown = Math.min(live.shown, text.length);
+  live.final = true;
+  if (rest) { liveFlush(T); liveStart(T, rest, false); }
+  liveKick(T);
+}
+
+const GLYPHS = "·✢✳✶✻✽✻✶✳✢";
+const IDLE_VERBS = ["Соображаю", "Размышляю", "Прикидываю", "Колдую", "Мозгую", "Варю ответ"];
+let glyphTimer = 0, gi = 0;
+function setText(id, t) { if ($(id).textContent !== t) $(id).textContent = t; }
+// строка активности — про активную вкладку
+function renderActivity() {
+  const on = !!(cur && cur.status.busy);
+  $("activity").hidden = !on;
+  if (!on) { clearInterval(glyphTimer); glyphTimer = 0; return; }
+  if (!glyphTimer) glyphTimer = setInterval(tickActivity, 120);
+  tickActivity();
+}
+// Пока Claude пишет вызов, входа ещё нет — «Готовлю команду»; когда плашка появилась — её действие.
+// Параллельных вызовов может быть несколько: показываем последний и число остальных.
+const TOOL_PREP = { Bash: "Готовлю команду", Read: "Выбираю файл", Edit: "Готовлю правку", MultiEdit: "Готовлю правки",
+  Write: "Готовлю файл", Grep: "Готовлю поиск", Glob: "Готовлю поиск", Agent: "Готовлю задание агенту", Task: "Готовлю задание агенту" };
+function toolActivity(T, tool) {
+  // только текущий ход: у прерванного раньше плашки так и остаются «выполняются»
+  const run = [];
+  for (let n = T.log.lastElementChild; n && n !== T.lastUser; n = n.previousElementSibling)
+    if (n.matches("details.tool.run")) run.unshift(n);
+  const last = run[run.length - 1];
+  if (!last) return TOOL_PREP[tool] || "Готовлю " + (tool || "инструмент");
+  return last.dataset.act + (run.length > 1 ? " (и ещё " + (run.length - 1) + ")" : "");
+}
+function tickActivity() {
+  if (!cur) return;
+  const s = cur.status, act = cur.act;
+  gi = (gi + 1) % GLYPHS.length;
+  setText("glyph", calm.matches ? "✻" : GLYPHS[gi]);
+  const verb = cur.log.querySelector(".ask:not(.done)") ? "Жду ответа"
+    : act.phase === "thinking" ? "Думаю"
+    : act.phase === "writing" ? "Пишу"
+    : act.phase === "tool" ? toolActivity(cur, act.tool)
+    : cur.idleVerb;
+  setText("verb", verb + "…");
+  const sec = s.busy_since ? Math.max(0, Math.floor(Date.now() / 1000 - s.busy_since)) : 0;
+  const meta = [sec < 60 ? sec + " с" : Math.floor(sec / 60) + " мин " + (sec % 60) + " с"];
+  if (act.tokens) meta.push("↓ " + (act.tokens < 1000 ? act.tokens : (act.tokens / 1000).toFixed(1) + "k") + " ток.");
+  setText("meta", s.busy_since ? "(" + meta.join(" · ") + ")" : "");
+}
+
+// Сервер присылает длинные результаты и входы инструментов обрезанными (cut — полный размер),
+// целиком — по кнопке. Так история при подключении в несколько раз меньше.
+const FULL_MAX = 200000;
+const fullText = (t) => t.length > FULL_MAX ? t.slice(0, FULL_MAX) + "\n…показано " + Math.round(FULL_MAX / 1024) + " КБ из " + Math.round(t.length / 1024) : t;
+function fullBtn(T, ev, apply) {
+  const label = "Показать целиком · " + (ev.cut < 1024 ? ev.cut + " Б" : Math.round(ev.cut / 1024) + " КБ");
+  const b = el("button", "full", label);
+  b.type = "button";
+  const url = "/api/event?" + new URLSearchParams({ tab: T.id, gen: T.gen || "", seq: ev.seq || 0 });
+  b.onclick = async () => {
+    b.disabled = true; b.textContent = "Загружаю…";
+    try {
+      const r = await api(url);
+      if (!r.ok) throw new Error(r.status === 404 ? "история вкладки изменилась" : "ошибка " + r.status);
+      apply(await r.json());
+      b.remove();
+    } catch (e) {
+      b.disabled = false; b.textContent = "Не загрузилось: " + (e.message || "нет связи") + " · ещё раз";
+    }
+  };
+  return b;
+}
+
+function toolSummary(name, inp) {
+  inp = inp || {};
+  const s = inp.description || inp.command || inp.file_path || inp.pattern || inp.url || inp.query || inp.prompt
+    || Object.values(inp).find((v) => typeof v === "string" && v.trim()) || "";
+  return String(s).split("\n")[0].slice(0, 120);
+}
+
+// Плашка инструмента по-человечески: label — вид действия, text — что именно, detail — команда/путь мелко,
+// act — для строки активности («Читаю index.html»)
+function toolInfo(T, name, inp) {
+  inp = inp || {};
+  const first = (s) => String(s || "").split("\n")[0].slice(0, 300);
+  const P = (p) => relPath(T, p).replace(/^\/home\/[^/]+\//, "~/");
+  const base = (p) => String(p || "").replace(/\/+$/, "").split("/").pop() || String(p || "");
+  const dir = (p) => { const r = P(p), i = r.lastIndexOf("/"); return i > 0 ? r.slice(0, i) : ""; };
+  const lines = (s) => String(s || "").split("\n").length;
+  const n = (k, one, few, many) => k + " " + (k % 10 === 1 && k % 100 !== 11 ? one : k % 10 >= 2 && k % 10 <= 4 && (k % 100 < 10 || k % 100 >= 20) ? few : many);
+  switch (name) {
+    case "Bash": {
+      const cmd = first(inp.command);
+      const label = inp.run_in_background ? "Команда в фоне" : "Команда";
+      return inp.description
+        ? { label, text: inp.description, detail: "$ " + cmd, act: inp.description }
+        : { label, text: cmd, act: "Выполняю команду" };
+    }
+    case "BashOutput": case "TaskOutput":
+      return { label: "Фон", text: "Смотрю вывод фоновой задачи", act: "Смотрю вывод задачи" };
+    case "KillShell": case "KillBash": case "TaskStop":
+      return { label: "Фон", text: "Останавливаю фоновую задачу", act: "Останавливаю задачу" };
+    case "Read": {
+      const f = base(inp.file_path);
+      const range = inp.offset || inp.limit ? ", строки " + (inp.offset || 1) + (inp.limit ? "–" + ((inp.offset || 1) + inp.limit - 1) : "…") : "";
+      return { label: "Чтение", text: f + range, detail: dir(inp.file_path), act: "Читаю " + f };
+    }
+    case "Edit": {
+      const f = base(inp.file_path), a = lines(inp.old_string), b = lines(inp.new_string);
+      return { label: "Правка", text: f + (inp.replace_all ? " (все вхождения)" : ""), detail: ["−" + a + " +" + b + " стр.", dir(inp.file_path)].filter(Boolean).join(" · "), act: "Правлю " + f };
+    }
+    case "MultiEdit": {
+      const f = base(inp.file_path), k = (inp.edits || []).length;
+      return { label: "Правка", text: f + ", " + n(k, "правка", "правки", "правок"), detail: dir(inp.file_path), act: "Правлю " + f };
+    }
+    case "Write": {
+      const f = base(inp.file_path);
+      return { label: "Запись", text: f, detail: [n(lines(inp.content), "строка", "строки", "строк"), dir(inp.file_path)].filter(Boolean).join(" · "), act: "Пишу " + f };
+    }
+    case "NotebookEdit": {
+      const f = base(inp.notebook_path);
+      return { label: "Правка", text: f, detail: dir(inp.notebook_path), act: "Правлю " + f };
+    }
+    case "Glob":
+      return { label: "Поиск файлов", text: inp.pattern, detail: inp.path ? "в " + P(inp.path) : "", act: "Ищу файлы " + inp.pattern };
+    case "Grep":
+      return { label: "Поиск", text: "«" + inp.pattern + "»", detail: [inp.glob || inp.type || "", inp.path ? "в " + P(inp.path) : ""].filter(Boolean).join(" · "), act: "Ищу «" + inp.pattern + "»" };
+    case "WebFetch": {
+      let host = inp.url || "";
+      try { const u = new URL(inp.url); host = u.host + (u.pathname === "/" ? "" : u.pathname); } catch (e) {}
+      return { label: "Веб", text: host, detail: first(inp.prompt), act: "Открываю " + host };
+    }
+    case "WebSearch":
+      return { label: "Поиск в сети", text: inp.query, act: "Ищу в интернете: " + inp.query };
+    case "Agent": case "Task":
+      return { label: "Агент", text: inp.description || "без описания", detail: inp.subagent_type || "", act: "Агент: " + (inp.description || "работает") };
+    case "TodoWrite": {
+      const todos = inp.todos || [], done = todos.filter((t) => t.status === "completed").length;
+      const now = todos.find((t) => t.status === "in_progress");
+      return { label: "План", text: now ? (now.activeForm || now.content) : "Обновляю список задач", detail: "готово " + done + " из " + todos.length, act: "Обновляю список задач" };
+    }
+    case "Skill":
+      return { label: "Навык", text: inp.skill || inp.command || "", detail: first(inp.args), act: "Запускаю навык " + (inp.skill || "") };
+    case "ToolSearch":
+      return { label: "Инструменты", text: "Подключаю инструменты", detail: inp.query, act: "Подключаю инструменты" };
+    case "AskUserQuestion": {
+      const q = (inp.questions || [])[0] || {};
+      return { label: "Вопрос", text: q.question || "Вопрос вам", act: "Задаю вопрос" };
+    }
+    case "ExitPlanMode":
+      return { label: "План", text: "Предлагаю план", act: "Готовлю план" };
+    case "EnterPlanMode":
+      return { label: "План", text: "Перехожу в режим плана", act: "Перехожу в режим плана" };
+    case "Monitor": case "ScheduleWakeup":
+      return { label: "Ожидание", text: inp.reason || inp.description || toolSummary(name, inp) || "Жду", act: "Жду" };
+  }
+  const m = /^mcp__(.+?)__(.+)$/.exec(name || "");
+  if (m) {
+    const srv = m[1].replace(/^claude_ai_/, "").replace(/_/g, " ");
+    return { label: srv, text: m[2].replace(/_/g, " "), detail: toolSummary(name, inp), act: srv + ": " + m[2] };
+  }
+  return { label: name || "Инструмент", text: toolSummary(name, inp), act: "Выполняю " + (name || "инструмент") };
+}
+
+function handle(ev) {
+  switch (ev.type) {
+    case "batch": ev.events.forEach(handle); return;  // снимок всех вкладок при подключении
+    case "ack": {
+      const m = outbox.find((x) => x.cid === ev.cid);
+      if (m) outboxDrop(m);
+      return;
+    }
+    case "nack": {
+      const m = outbox.find((x) => x.cid === ev.cid);
+      if (m) { m.state = "failed"; m.err = ev.text; saveOutbox(); renderQueue(); }
+      return;
+    }
+    case "tabs": syncTabs(ev.tabs); return;
+    case "focus": switchTab(ev.tab); return;
+    case "modes":
+      modes = ev.modes;
+      modeCur = (cur && cur.status.mode) || "default";
+      buildModeMenu();
+      return;
+  }
+  // событие вкладки; ошибка без вкладки — в активную
+  const T = ev.tab ? tabs.get(ev.tab) : cur;
+  if (!T) return;
+  if (ev.seq) {
+    if (ev.seq <= T.seq) return;
+    T.seq = ev.seq;
+  }
+  stampSeq = T.seq;
+  switch (ev.type) {
+    case "reset":
+      T.log.replaceChildren();
+      T.nmsg = 0;
+      T.lastUser = null;
+      T.lastText = "";
+      if (T === cur) updPin();
+      T.tools = {};
+      cancelAnimationFrame(T.raf);
+      T.raf = 0; T.live = null; T.act = {}; T.replaying = true;
+      T.gen = ev.gen || null; T.seq = 0;
+      break;
+    case "resume":
+      // История на месте, дальше придёт только пропущенное. Законченный текст допечатываем,
+      // а недописанный убираем: сервер пришлёт его заново целиком.
+      if (T.live && T.live.final) liveFlush(T);
+      else if (T.live) { T.live.el.remove(); T.live = null; }
+      cancelAnimationFrame(T.raf);
+      T.raf = 0; T.act = {}; T.replaying = true;
+      break;
+    case "status": {
+      const prev = T.status, replayed = T.replaying;
+      T.replaying = false;
+      if (replayed) showUnread(T);  // история и пропущенное догружены
+      if (ev.busy && !T.status.busy) T.idleVerb = IDLE_VERBS[Math.floor(Math.random() * IDLE_VERBS.length)];
+      if (!ev.busy) { T.act = {}; if (T.live) { T.live.final = true; liveKick(T); } }
+      T.status = ev;
+      T.log.classList.toggle("busy", !!ev.busy);
+      // git: при смене папки и после каждого ответа Claude (он мог что-то поменять)
+      if (ev.cwd !== prev.cwd || (prev.busy && !ev.busy)) refreshGit(T);
+      renderTabs();
+      if (T === cur) renderHeader();
+      break;
+    }
+    case "btw":
+      T.btw = ev.items || [];
+      if (T === cur) renderBtw();
+      break;
+    case "queue":
+      T.queue = ev.items || [];
+      if (T === cur) renderQueue();
+      renderTabs();
+      break;
+    case "user":
+      T.lastUser = add(T, el("div", "msg user", ev.text));
+      T.lastText = "";
+      T.estimate = null;
+      T.pinned = true;
+      T.log.scrollTop = T.log.scrollHeight;
+      if (T === cur) updPin();
+      break;
+    case "text":
+      T.lastText = ev.text;  // исходный маркдаун последнего блока — для «копировать ответ»
+      if (!T.estimate) { const m = ESTIMATE_RE.exec(ev.text); if (m) T.estimate = m[1].toLowerCase(); }
+      liveFinal(T, ev.text);
+      break;
+    case "delta":
+      liveDelta(T, ev.text);
+      break;
+    case "live":
+      liveFlush(T);
+      liveStart(T, ev.text, true);
+      break;
+    case "activity":
+      T.act = ev;
+      if (T === cur && T.status.busy) tickActivity();
+      break;
+    case "tool_use": {
+      const d = el("details", "tool run");
+      const info = toolInfo(T, ev.name, ev.input);
+      const sum = el("summary"), tl = el("div", "tl");
+      tl.append(el("b", "", info.label), el("span", "", info.text || ""));
+      sum.appendChild(tl);
+      if (info.detail) sum.appendChild(el("div", "td", info.detail));
+      sum.title = ev.name;
+      d.appendChild(sum);
+      d.dataset.act = info.act || info.text || ev.name;
+      const pre = el("pre", "", JSON.stringify(ev.input, null, 2));
+      d.appendChild(pre);
+      if (ev.cut) d.appendChild(fullBtn(T, ev, (f) => { pre.textContent = JSON.stringify(f.input, null, 2); }));
+      T.tools[ev.id] = d;
+      add(T, d);
+      break;
+    }
+    case "tool_result": {
+      const d = T.tools[ev.tool_use_id];
+      const pre = el("pre", "", (ev.content || "(пусто)").slice(0, 20000) + (ev.cut ? "\n…" : ""));
+      if (d) {
+        d.appendChild(pre);
+        if (ev.cut) d.appendChild(fullBtn(T, ev, (f) => { pre.textContent = fullText(f.content || ""); }));
+        d.classList.remove("run"); if (ev.is_error) d.classList.add("err");
+      }
+      break;
+    }
+    case "permission":
+      add(T, permissionCard(T, ev));
+      notify(T, "Claude просит разрешение: " + ev.tool);
+      break;
+    case "question":
+      add(T, questionCard(T, ev));
+      notify(T, "Claude задаёт вопрос");
+      break;
+    case "plan":
+      add(T, planCard(T, ev));
+      notify(T, "План готов, ждёт одобрения");
+      break;
+    case "resolved": {
+      pendingAnswers.delete(T.id + ":" + ev.id);
+      T.log.querySelectorAll(`[data-req="${ev.id}"]`).forEach((c) => c.classList.add("done"));
+      break;
+    }
+    case "result": {
+      const r = add(T, el("div", "result",
+        (ev.is_error ? "⚠ ошибка · " : "✓ готово · ") +
+        (ev.turns ?? "?") + " ход. · " + Math.round((ev.duration_ms || 0) / 1000) + " с" +
+        (ev.cost ? " · $" + ev.cost.toFixed(3) : "")));
+      // ⧉ — последний текстовый блок ответа как есть, плоским текстом (маркдаун не раскрываем)
+      if (T.lastText) {
+        const text = T.lastText, b = r.appendChild(el("button", "cp", "⧉ копировать ответ"));
+        b.onclick = async () => {
+          const ok = await copyText(text);
+          b.textContent = ok ? "✓ скопировано" : "✕ нет доступа к буферу";
+          b.classList.toggle("done", ok);
+          setTimeout(() => { b.textContent = "⧉ копировать ответ"; b.classList.remove("done"); }, 1500);
+        };
+      }
+      // Claude оценил сложность — кнопка ставит вкладке подходящие модель и усилия
+      const o = T.estimate && ESTIMATE_OPTS[T.estimate];
+      if (o) {
+        const label = `⚙ ${T.estimate}: ${modelName(o.model)} · ${EFFORT_NAMES[o.effort]}`;
+        const b = r.appendChild(el("button", "cp", label));
+        b.title = "Модель сменится сразу, усилия — со следующим сообщением (процесс claude перезапустится и продолжит диалог)";
+        b.onclick = () => {
+          const s = T.status || {};
+          if ((s.model || "") === o.model && (s.effort || "") === o.effort) { b.textContent = "✓ уже стоят"; b.classList.add("done"); return; }
+          if (!send({ type: "options", tab: T.id, model: o.model, effort: o.effort })) { alert("Нет связи с сервером"); return; }
+          b.textContent = "✓ применено: " + modelName(o.model) + " · " + EFFORT_NAMES[o.effort];
+          b.classList.add("done");
+        };
+      }
+      T.lastText = "";
+      T.estimate = null;
+      notify(T, "Claude закончил");
+      break;
+    }
+    case "note":
+      add(T, el("div", "result", ev.text));
+      break;
+    case "error":
+      add(T, el("div", "error", ev.text));
+      break;
+  }
+}
+
+// Путь относительно папки вкладки — на телефоне длинные абсолютные пути не помещаются
+function relPath(T, p) {
+  const cwd = (T.status && T.status.cwd || "").replace(/\/$/, "");
+  p = String(p || "");
+  return cwd && p.startsWith(cwd + "/") ? p.slice(cwd.length + 1) : p;
+}
+
+// Правка «было → стало»: общие строки в начале и конце — контекстом (не больше 3), остальное — −/+
+function editDiff(oldS, newS) {
+  const a = String(oldS || "").split("\n"), b = String(newS || "").split("\n");
+  let pre = 0;
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  const box = el("div", "diff");
+  const row = (text, cls) => {
+    const r = el("div", "ln " + cls);
+    r.append(el("span", "no", cls === "add" ? "+" : cls === "del" ? "−" : ""), el("span", "tx", text));
+    box.appendChild(r);
+  };
+  if (pre > 3) row("…", "hunk");
+  a.slice(Math.max(0, pre - 3), pre).forEach((l) => row(l, ""));
+  a.slice(pre, a.length - suf).forEach((l) => row(l, "del"));
+  b.slice(pre, b.length - suf).forEach((l) => row(l, "add"));
+  a.slice(a.length - suf, a.length - suf + 3).forEach((l) => row(l, ""));
+  if (suf > 3) row("…", "hunk");
+  return box;
+}
+
+// Тело карточки разрешения: заголовок по-человечески и то, что важно для решения
+function permissionBody(T, ev) {
+  const inp = ev.input || {}, t = ev.tool;
+  const P = (p) => relPath(T, p);
+  const parts = [];
+  const pre = (text) => parts.push(el("pre", "", text));
+  const line = (text) => parts.push(el("div", "msg", text));
+  let head;
+  switch (t) {
+    case "Bash":
+      head = inp.description ? inp.description : "Выполнить команду";
+      pre(inp.command || "");
+      if (inp.run_in_background) line("В фоне");
+      break;
+    case "Edit":
+      head = "Изменить " + P(inp.file_path) + (inp.replace_all ? " (все вхождения)" : "");
+      parts.push(editDiff(inp.old_string, inp.new_string));
+      break;
+    case "MultiEdit":
+      head = "Изменить " + P(inp.file_path) + " (" + (inp.edits || []).length + " правок)";
+      for (const e of inp.edits || []) parts.push(editDiff(e.old_string, e.new_string));
+      break;
+    case "Write": {
+      const text = String(inp.content || ""), n = text.split("\n").length;
+      head = "Записать файл " + P(inp.file_path);
+      line("Строк: " + n + ", символов: " + text.length);
+      pre(text.split("\n").slice(0, 40).join("\n") + (n > 40 ? "\n…" : ""));
+      break;
+    }
+    case "NotebookEdit":
+      head = "Изменить блокнот " + P(inp.notebook_path);
+      pre(inp.new_source || "");
+      break;
+    case "Read":
+      head = "Прочитать " + P(inp.file_path);
+      if (inp.offset || inp.limit) line("Строки " + (inp.offset || 1) + (inp.limit ? "–" + ((inp.offset || 1) + inp.limit - 1) : "…"));
+      break;
+    case "Glob":
+      head = "Найти файлы " + inp.pattern + (inp.path ? " в " + P(inp.path) : "");
+      break;
+    case "Grep":
+      head = "Искать «" + inp.pattern + "»" + (inp.path ? " в " + P(inp.path) : "") + (inp.glob ? " (" + inp.glob + ")" : "");
+      break;
+    case "WebFetch":
+      head = "Открыть страницу";
+      pre(inp.url || "");
+      if (inp.prompt) line("Зачем: " + inp.prompt);
+      break;
+    case "WebSearch":
+      head = "Искать в интернете";
+      pre(inp.query || "");
+      break;
+    case "Agent": case "Task":
+      head = "Запустить агента" + (inp.description ? ": " + inp.description : "");
+      if (inp.prompt) pre(inp.prompt);
+      break;
+    default: {
+      head = ev.title || "Разрешить " + t + "?";
+      // параметры «ключ: значение» вместо JSON; вложенное — компактным JSON
+      const kv = Object.entries(inp).map(([k, v]) =>
+        k + ": " + (typeof v === "string" ? v : JSON.stringify(v)));
+      if (kv.length) pre(kv.join("\n"));
+    }
+  }
+  if (ev.reason) line("Почему спрашивает: " + ev.reason);
+  if (ev.blocked_path) line("Вне разрешённых папок: " + P(ev.blocked_path));
+  return { head, parts };
+}
+
+function permissionCard(T, ev) {
+  const c = el("div", "ask");
+  c.dataset.req = ev.id;
+  const { head, parts } = permissionBody(T, ev);
+  const title = el("div", "title");
+  title.append(el("span", "tool", ev.tool), document.createTextNode(" " + head));
+  c.appendChild(title);
+  c.append(...parts);
+  const raw = el("details", "raw");
+  raw.append(el("summary", "", "Подробнее"), el("pre", "", JSON.stringify(ev.input, null, 2)));
+  c.appendChild(raw);
+  const row = el("div", "row");
+  const yes = el("button", "primary", "Разрешить");
+  const no = el("button", "danger", "Отклонить");
+  yes.onclick = () => sendAnswer(T, c, { type: "answer", tab: T.id, id: ev.id, allow: true });
+  no.onclick = () => {
+    const why = prompt("Причина / что сделать вместо этого (необязательно):") || "";
+    sendAnswer(T, c, { type: "answer", tab: T.id, id: ev.id, allow: false, message: why });
+  };
+  row.append(yes, no);
+  c.appendChild(row);
+  return c;
+}
+
+// ExitPlanMode: одобрить план с выбором режима для выполнения или вернуть на доработку
+function planCard(T, ev) {
+  const c = el("div", "ask");
+  c.dataset.req = ev.id;
+  const title = el("div", "title ptitle");
+  title.appendChild(el("span", "", "План готов. Выполнять?"));
+  if (ev.input.plan) {
+    const fs = el("button", "", "⤢");
+    fs.title = "Читать во весь экран";
+    fs.onclick = () => openFull("План", "", renderText(ev.input.plan), ev.input.plan);
+    title.appendChild(fs);
+  }
+  c.appendChild(title);
+  const plan = ev.input.plan ? renderText(ev.input.plan) : el("div", "msg", "Текст плана — в сообщении выше.");
+  plan.classList.add("plan");
+  c.appendChild(plan);
+  const row = el("div", "row");
+  const go = (mode) => () => sendAnswer(T, c, { type: "answer", tab: T.id, id: ev.id, allow: true, mode });
+  const ask = el("button", "primary", "Выполнять, спрашивать правки");
+  ask.onclick = go("default");
+  const edits = el("button", "", "Выполнять, правки без вопросов");
+  edits.onclick = go("acceptEdits");
+  const back = el("button", "");
+  const label = () => { back.textContent = planDraftCount(T.id + ":" + ev.id) ? "Доработать план (черновик)…" : "Доработать план…"; };
+  label();
+  back.onclick = () => openPlanEdit(T, ev, c, label);
+  row.append(ask, edits, back);
+  c.appendChild(row);
+  return c;
+}
+
+// Окна поверх ленты закрываются и кнопкой «назад» телефона: на каждое открытое — запись в истории.
+const layers = [];
+let skipPop = 0;
+function openLayer(d) {
+  if (d.open) return;
+  d.showModal();
+  layers.push(d);
+  history.pushState({ layer: layers.length }, "");
+}
+for (const id of ["full", "planEdit"]) {
+  $(id).addEventListener("close", () => {
+    const i = layers.indexOf($(id));
+    if (i < 0) return;           // закрыто кнопкой «назад»: запись истории уже снята
+    layers.splice(i, 1);
+    skipPop++;
+    history.back();
+  });
+}
+window.addEventListener("popstate", () => {
+  if (skipPop) { skipPop--; return; }
+  const d = layers.pop();
+  if (d) d.close();
+});
+
+// Во весь экран: блок кода, таблица или план; копируется исходный текст
+let fullCopyText = "";
+function openFull(title, sub, node, text) {
+  $("fullTitle").textContent = title;
+  $("fullSub").textContent = sub;
+  const box = node.classList.contains("msg") ? node : el("div", "msg text");
+  if (box !== node) box.appendChild(node);
+  // в окне свои кнопки, у блоков кода внутри оставляем только «скопировать»
+  box.querySelectorAll(".code .fs, .tblfs, .cursor").forEach((b) => b.remove());
+  $("fullBody").replaceChildren(box);
+  $("fullBody").scrollTop = 0;
+  fullCopyText = text;
+  openLayer($("full"));
+}
+let fullZoom = load("webui_full_zoom", 1), fullWrapOn = load("webui_full_wrap", true);
+function fullApply() {
+  $("fullBody").style.setProperty("--fz", fullZoom);
+  $("full").classList.toggle("wrap", fullWrapOn);
+  $("fullWrap").classList.toggle("on", fullWrapOn);
+}
+fullApply();
+$("fullWrap").onclick = () => { fullWrapOn = !fullWrapOn; store("webui_full_wrap", fullWrapOn); fullApply(); };
+const fullZoomBy = (k) => () => {
+  fullZoom = Math.min(2.5, Math.max(0.6, Math.round(fullZoom * k * 100) / 100));
+  store("webui_full_zoom", fullZoom);
+  fullApply();
+};
+$("fullSmaller").onclick = fullZoomBy(1 / 1.15);
+$("fullBigger").onclick = fullZoomBy(1.15);
+$("fullClose").onclick = () => $("full").close();
+$("fullCopy").onclick = async () => {
+  const b = $("fullCopy"), ok = await copyText(fullCopyText);
+  b.textContent = ok ? "✓" : "✕";
+  setTimeout(() => { b.textContent = "⧉"; }, 1500);
+};
+
+// Правки к плану: тап по пункту плана — поле правки под ним; плюс общие замечания.
+// Черновик живёт в localStorage до отправки: не теряется при перезагрузке и обрыве связи.
+const PE_SEL = "h1, h2, h3, h4, h5, h6, p, li, blockquote, .code, .tbl";
+let pe = null;   // { T, ev, card, key, done }
+const planDrafts = () => load("webui_plan_drafts", {});
+function planDraftCount(key) {
+  const d = planDrafts()[key];
+  return d ? Object.values(d.notes || {}).filter((v) => v.trim()).length + (d.general || "").trim().length : 0;
+}
+function planDraftSave() {
+  if (!pe) return;
+  const all = planDrafts(), notes = {};
+  $("peBody").querySelectorAll(".pnote").forEach((n) => { notes[n.dataset.i] = n.querySelector("textarea").value; });
+  const general = $("peGeneral").value;
+  const week = Date.now() - 7 * 86400e3;
+  for (const k in all) if (!(all[k].t > week)) delete all[k];
+  if (Object.values(notes).some((v) => v.trim()) || general.trim()) all[pe.key] = { notes, general, t: Date.now() };
+  else delete all[pe.key];
+  store("webui_plan_drafts", all);
+}
+// пункт плана, к которому относится тап: абзац внутри пункта списка или цитаты — сам пункт
+function peTarget(node) {
+  let t = node.closest(PE_SEL);
+  if (!t || !$("peBody").contains(t)) return null;
+  const outer = t.matches("p") && t.parentElement.closest("li, blockquote");
+  return outer && $("peBody").contains(outer) ? outer : t;
+}
+function peQuote(t) {
+  const c = t.cloneNode(true);
+  c.querySelectorAll(".pnote, button" + (t.matches("li") ? ", ul, ol" : "")).forEach((x) => x.remove());
+  const q = c.textContent.replace(/\s+/g, " ").trim();
+  return q.length > 200 ? q.slice(0, 200) + "…" : q;
+}
+function peNote(t, text, focus) {
+  let n = t.matches("li") ? t.querySelector(":scope > .pnote") : t.nextElementSibling;
+  if (!n || !n.classList.contains("pnote")) {
+    n = el("div", "pnote");
+    n.dataset.i = [...$("peBody").querySelectorAll(PE_SEL)].indexOf(t);
+    const ta = el("textarea");
+    ta.rows = 2;
+    ta.placeholder = "Что изменить в этом пункте…";
+    ta.value = text || "";
+    ta.oninput = planDraftSave;
+    const x = el("button", "", "✕");
+    x.title = "Убрать правку";
+    x.onclick = (e) => { e.stopPropagation(); n.remove(); t.classList.remove("noted"); planDraftSave(); peCount(); };
+    n.append(ta, x);
+    if (t.matches("li")) t.insertBefore(n, t.querySelector(":scope > ul, :scope > ol"));
+    else t.after(n);
+    t.classList.add("noted");
+  }
+  if (focus) n.querySelector("textarea").focus();
+  return n;
+}
+function peCount() {
+  const n = $("peBody").querySelectorAll(".pnote").length;
+  $("peSub").textContent = n ? "Правок к пунктам: " + n : "Тапни по пункту, чтобы написать к нему правку";
+}
+function openPlanEdit(T, ev, card, onClose) {
+  const key = T.id + ":" + ev.id, draft = planDrafts()[key] || {};
+  pe = { T, ev, card, key, onClose };
+  const body = [];
+  if (ev.input.plan) {
+    const plan = renderText(ev.input.plan);
+    plan.querySelectorAll(".code .fs, .tblfs").forEach((b) => b.remove());
+    body.push(el("div", "hint", "Тапни по пункту или абзацу — под ним появится поле для правки."), plan);
+  } else body.push(el("div", "hint", "Текст плана — в сообщении выше. Напиши правки в поле внизу."));
+  $("peBody").replaceChildren(...body);
+  const targets = [...$("peBody").querySelectorAll(PE_SEL)];
+  for (const [i, text] of Object.entries(draft.notes || {})) if (targets[i]) peNote(targets[i], text);
+  $("peGeneral").value = draft.general || "";
+  peCount();
+  openLayer($("planEdit"));
+}
+$("peBody").addEventListener("click", (e) => {
+  if (e.target.closest(".pnote, a, button")) return;
+  const t = peTarget(e.target);
+  if (!t || window.getSelection().toString()) return;   // выделение текста — не тап
+  peNote(t, "", true);
+  peCount();
+  planDraftSave();
+});
+$("peGeneral").oninput = planDraftSave;
+$("peClose").onclick = () => $("planEdit").close();
+$("planEdit").addEventListener("close", () => { if (pe) { planDraftSave(); pe.onClose(); pe = null; } });
+$("peSend").onclick = () => {
+  if (!pe) return;
+  const { T, ev, card, key } = pe;
+  const items = [];
+  $("peBody").querySelectorAll(".pnote").forEach((n) => {
+    const text = n.querySelector("textarea").value.trim();
+    const t = n.classList.contains("pnote") && (n.parentElement.matches("li") ? n.parentElement : n.previousElementSibling);
+    if (text && t) items.push(`${items.length + 1}. К пункту «${peQuote(t)}»:\n${text}`);
+  });
+  const general = $("peGeneral").value.trim();
+  if (!items.length && !general) {
+    if (!confirm("Правок нет. Вернуть план на доработку без пояснений?")) return;
+  }
+  let message = "Пользователь не одобрил план, доработай его";
+  if (items.length || general) {
+    message = "Доработай план с учётом правок.";
+    if (items.length) message += "\n\n" + items.join("\n\n");
+    if (general) message += "\n\n" + (items.length ? "Общие замечания:\n" : "") + general;
+  }
+  if (!card.classList.contains("done"))
+    sendAnswer(T, card, { type: "answer", tab: T.id, id: ev.id, allow: false, message });
+  const all = planDrafts();
+  delete all[key];
+  store("webui_plan_drafts", all);
+  pe = null;
+  $("planEdit").close();
+};
+
+function questionCard(T, ev) {
+  const c = el("div", "ask");
+  c.dataset.req = ev.id;
+  const answers = {};
+  for (const q of ev.input.questions || []) {
+    c.appendChild(el("div", "title", q.question));
+    const picked = new Set();
+    // кнопки этого вопроса: все вопросы лежат в одной карточке, снимать выделение можно только у своих
+    const btns = [];
+    let custom = "";
+    const save = () => { answers[q.question] = [...picked, custom].filter(Boolean).join(", "); };
+    // preview варианта показываем под списком, когда вариант выбран
+    const pv = el("pre", "preview");
+    pv.hidden = true;
+    const other = el("button", "opt", "Свой ответ…");
+    const clearOther = () => { custom = ""; other.textContent = "Свой ответ…"; other.classList.remove("sel"); };
+    for (const o of q.options || []) {
+      const b = el("button", "opt");
+      b.appendChild(document.createTextNode(o.label));
+      if (o.description) b.appendChild(el("small", "", o.description));
+      b.onclick = () => {
+        if (!q.multiSelect) {
+          const was = picked.has(o.label);
+          picked.clear(); btns.forEach((x) => x.classList.remove("sel")); clearOther();
+          if (was) picked.add(o.label);
+        }
+        picked.has(o.label) ? picked.delete(o.label) : picked.add(o.label);
+        b.classList.toggle("sel", picked.has(o.label));
+        save();
+        pv.textContent = o.preview || "";
+        pv.hidden = !(o.preview && picked.has(o.label));
+      };
+      btns.push(b);
+      c.appendChild(b);
+    }
+    c.appendChild(pv);
+    other.onclick = () => {
+      const t = prompt(q.question, custom);
+      if (t === null) return;
+      if (!t.trim()) { clearOther(); save(); return; }
+      if (!q.multiSelect) { picked.clear(); btns.forEach((x) => x.classList.remove("sel")); pv.hidden = true; }
+      custom = t.trim(); other.textContent = "Свой ответ: " + custom; other.classList.add("sel");
+      save();
+    };
+    c.appendChild(other);
+  }
+  const row = el("div", "row");
+  const ok = el("button", "primary", "Ответить");
+  ok.onclick = () => sendAnswer(T, c, { type: "answer", tab: T.id, id: ev.id, answers });
+  const skip = el("button", "", "Пропустить");
+  skip.onclick = () => sendAnswer(T, c, { type: "answer", tab: T.id, id: ev.id, answers: {} });
+  row.append(ok, skip);
+  c.appendChild(row);
+  return c;
+}
+
+// история при подключении не уведомляет; событие фоновой вкладки помечает её в полосе вкладок
+function notify(T, text) {
+  if (T.replaying) return;
+  if (T !== cur) { T.unread = true; renderTabs(); }
+  if (tabs.size > 1) text = tabTitle(T) + ": " + text;
+  // с включённым push уведомление пришлёт сервер — своё не показываем, чтобы не было двух
+  if (!pushOn && document.hidden && "Notification" in window && Notification.permission === "granted") {
+    try { new Notification(text); } catch (e) {}
+  }
+  if (navigator.vibrate) navigator.vibrate(100);
+}
+
+function submit() {
+  const text = input.value.trim();
+  if (!text || !cur) return;
+  const bm = /^\/btw(?:\s+([\s\S]*))?$/.exec(text);
+  if (bm) {
+    // как в консольном Claude Code: «/btw вопрос» — вопрос в сторону, «/btw» — открыть панель
+    if (bm[1] && bm[1].trim() && !askSide(bm[1].trim())) return alert("Нет связи с сервером");
+    input.value = ""; grow(); saveDrafts();
+    return btwShow(true);
+  }
+  if (!ctxConfirm(cur)) return;
+  // до ack сообщение лежит в outbox и переживает обрыв и перезагрузку
+  const m = { cid: Date.now().toString(36) + Math.random().toString(36).slice(2), tab: cur.id, text, t: Date.now() };
+  outbox.push(m);
+  saveOutbox();
+  input.value = "";
+  grow();
+  saveDrafts();
+  if (sendItem(m)) { ping(); setTimeout(renderQueue, 1600); } else wake("отправка");
+  renderQueue();
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+}
+function grow() { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; }
+input.addEventListener("input", grow);
+input.addEventListener("input", saveDrafts);
+input.addEventListener("keydown", (e) => {
+  // Enter отправляет на компьютере; на телефоне перевод строки, отправка кнопкой
+  if (e.key === "Enter" && !e.shiftKey && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); submit(); }
+});
+$("send").onclick = submit;
+
+// Вопрос в сторону (/btw): ответ из контекста диалога без инструментов, в историю сессии не пишется.
+// Ветка живёт на сервере у вкладки (видна с любого устройства), панель открыта или нет — на этой странице.
+const btwBox = $("btw"), btwList = $("btwList"), btwInput = $("btwInput");
+let btwOpen = false;
+function askSide(text) { return cur ? send({ type: "btw", tab: cur.id, text }) : false; }
+function btwShow(open) {
+  btwOpen = open;
+  btwBox.hidden = !open;
+  document.body.classList.toggle("btwOpen", open);
+  renderBtw();
+  if (open) { btwGrow(); btwList.scrollTop = btwList.scrollHeight; btwInput.focus(); }
+}
+function renderBtw() {
+  const items = cur ? cur.btw : [];
+  const done = items.filter((b) => b.a || b.error).length;
+  if (btwOpen && cur) cur.btwSeen = done;
+  const btn = $("btwBtn");
+  btn.classList.toggle("wait", items.some((b) => !b.a && !b.error));
+  btn.classList.toggle("has", !btwOpen && !!cur && done > cur.btwSeen);
+  if (!btwOpen) return;
+  $("btwClear").hidden = !items.length;
+  const stick = btwList.scrollHeight - btwList.scrollTop - btwList.clientHeight < 60;
+  btwList.replaceChildren(...(items.length ? [] : [el("div", "empty",
+    "Например: «что у нас значит „плитка“?» или «кратко: что такое VAPID?». Основной диалог продолжит работу.")]));
+  for (const b of items) {
+    btwList.appendChild(el("div", "bq", b.q));
+    if (b.a) {
+      const a = renderText(b.a);
+      a.classList.add("ba");
+      const cp = a.insertBefore(el("button", "cpa", "⧉"), a.firstChild);
+      cp.title = "Скопировать ответ";
+      cp.onclick = async () => {
+        const ok = await copyText(b.a);
+        cp.textContent = ok ? "✓" : "✕";
+        cp.classList.toggle("done", ok);
+        setTimeout(() => { cp.textContent = "⧉"; cp.classList.remove("done"); }, 1500);
+      };
+      btwList.appendChild(a);
+    } else if (b.error) {
+      btwList.appendChild(el("div", "err", "⚠ " + b.error));
+    } else {
+      const w = btwList.appendChild(el("div", "wait"));
+      w.append(el("span", "glyph", "✻ "), "Думаю…");
+    }
+  }
+  if (stick) btwList.scrollTop = btwList.scrollHeight;
+}
+function btwSubmit() {
+  const text = btwInput.value.trim();
+  if (!text) return;
+  if (!askSide(text)) { wake("вопрос в сторону"); return alert("Нет связи с сервером"); }
+  btwInput.value = ""; btwGrow();
+  btwList.scrollTop = btwList.scrollHeight;
+}
+function btwGrow() { btwInput.style.height = "auto"; btwInput.style.height = btwInput.scrollHeight + "px"; }
+btwInput.addEventListener("input", btwGrow);
+btwInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); btwSubmit(); }
+  if (e.key === "Escape") { e.preventDefault(); btwShow(false); input.focus(); }
+});
+$("btwSend").onclick = btwSubmit;
+$("btwBtn").onclick = () => btwShow(true);
+$("btwClose").onclick = () => btwShow(false);
+$("btwClear").onclick = () => { if (cur && !send({ type: "btw_clear", tab: cur.id })) alert("Нет связи с сервером"); };
+// стоп в очередь не ставим: запоздавшая остановка прервала бы уже новую работу
+$("stop").onclick = () => { if (cur && !send({ type: "interrupt", tab: cur.id })) alert("Нет связи с сервером"); };
+
+// навигация по папкам: тап по папке заходит в неё, «Новая сессия» запускает агента там
+let menuCwd = "", browseSeq = 0;
+async function browse(path) {
+  const box = $("dirs"), seq = ++browseSeq;
+  $("sessions").innerHTML = "";
+  try {
+    const r = await api(`/api/dirs?path=${encodeURIComponent(path)}`);
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.status);
+    if (seq !== browseSeq) return;  // пока шёл запрос, ушли в другую папку
+    menuCwd = data.path;
+    $("newCwd").textContent = data.path;
+    loadSessions(data.path, seq);
+    box.innerHTML = "";
+    const go = (p) => () => browse(p);
+    if (data.parent) { const up = el("button", "", "⬆ .."); up.onclick = go(data.parent); box.appendChild(up); }
+    for (const d of data.dirs) {
+      const b = el("button", "", "📁 " + d);
+      b.onclick = go(data.path.replace(/\/$/, "") + "/" + d);
+      box.appendChild(b);
+    }
+  } catch (e) { box.textContent = "Ошибка: " + e.message; }
+}
+
+// прошлые сессии папки грузятся сразу при заходе в неё
+async function loadSessions(cwd, seq) {
+  const box = $("sessions");
+  box.textContent = "Загрузка сессий…";
+  try {
+    const r = await api(`/api/sessions?cwd=${encodeURIComponent(cwd)}`);
+    if (!r.ok) throw new Error(r.status);
+    const list = await r.json();
+    if (seq !== browseSeq) return;
+    box.innerHTML = list.length ? "" : "Прошлых сессий нет";
+    for (const s of list) {
+      const b = el("button", "sess", s.title.slice(0, 100));
+      b.appendChild(el("small", "", new Date(s.modified).toLocaleString() + (s.branch ? " · " + s.branch : "") +
+        (s.ctx ? " · " + kTok(s.ctx) + " ток." + (s.ctx > CTX_BIG ? " ⚠" : "") : "")));
+      // старый большой диалог: кэш давно истёк, первое же сообщение отправит его целиком
+      b.onclick = () => (s.ctx || 0) <= CTX_WARN || tabOpen(s.id) || confirm(`Диалог большой: ${Math.round(s.ctx / 1000)} тыс. токенов. ` +
+        "Каждое сообщение в нём отправляет всё это заново, а первое после перерыва — ещё и без кэша.\n\nОткрыть всё равно?")
+        ? openSession(cwd, s.id) : null;
+      box.appendChild(b);
+    }
+  } catch (e) { if (seq === browseSeq) box.textContent = "Ошибка: " + e.message; }
+}
+
+// меню: новая вкладка в выбранной папке (по умолчанию — папка активной вкладки) или прошлая сессия
+function menuView(settings) {
+  $("menuMain").hidden = settings;
+  $("menuSettings").hidden = !settings;
+}
+// при старте — без запроса токена (вход спросит connect), из меню — как обычный запрос к API
+async function loadModels(quiet) {
+  try {
+    const r = await (quiet ? fetch : api)("/api/models");
+    if (r.ok) models = (await r.json()).models;
+  } catch (e) {}
+  renderOpts();
+  renderClaude();
+}
+function renderOpts() {
+  const ms = $("optModel"), es = $("optEffort");
+  const list = models.length ? models : [{ value: "default", displayName: "по умолчанию" }];
+  if (optModel && !modelOf(optModel)) list.push({ value: optModel, displayName: optModel });
+  ms.replaceChildren(...list.map((m) => {
+    const o = el("option", "", m.value === "default" ? "П" + defaultName().slice(1) : m.displayName);
+    o.value = m.value === "default" ? "" : m.value;
+    return o;
+  }));
+  ms.value = optModel;
+  const m = modelOf(optModel);
+  const levels = m && m.supportsEffort === false ? [] : (m && m.supportedEffortLevels) || Object.keys(EFFORT_NAMES);
+  if (optEffort && !levels.includes(optEffort)) optEffort = "";
+  es.replaceChildren(el("option", "", "По умолчанию"), ...levels.map((l) => {
+    const o = el("option", "", EFFORT_NAMES[l] || l);
+    o.value = l;
+    return o;
+  }));
+  es.firstChild.value = "";
+  es.value = optEffort;
+  es.disabled = !levels.length;
+  $("optsNote").textContent = (m && m.description ? m.description + ". " : "") +
+    (levels.length ? "Больше усилий — глубже думает, но дольше и дороже." : "Эта модель не поддерживает выбор усилий.");
+  // у активной вкладки другие модель или усилия — можно применить к ней
+  const s = cur ? cur.status : {};
+  const differs = cur && "busy" in s && ((s.model || "") !== optModel || (s.effort || "") !== optEffort);
+  $("optsApply").hidden = !differs;
+  $("optsApply").title = "Модель сменится сразу, усилия — со следующим сообщением (процесс claude перезапустится и продолжит диалог)";
+  if (differs) $("optsApply").textContent = `Применить к текущей вкладке (сейчас ${modelName(s.model)}, усилия ${EFFORT_NAMES[s.effort] || "по умолчанию"})`;
+}
+$("optModel").onchange = () => {
+  optModel = $("optModel").value;
+  renderOpts();  // у новой модели может не быть выбранного уровня усилий — он сбросится
+  store("webui_new_model", optModel);
+  store("webui_new_effort", optEffort);
+};
+$("optEffort").onchange = () => { optEffort = $("optEffort").value; store("webui_new_effort", optEffort); renderOpts(); };
+loadModels(true);
+$("optsApply").onclick = () => {
+  if (!cur || !send({ type: "options", tab: cur.id, model: optModel, effort: optEffort })) { alert("Нет связи с сервером"); return; }
+  $("menu").close();
+};
+function openMenu() {
+  menuView(false);
+  loadModels();
+  $("menu").showModal();
+  renderPush();
+  $("tabsNote").textContent = "Прошлая сессия откроется в новой вкладке, а если она уже открыта — в своей. " +
+    "Закрытая вкладка останется в списке сессий своей папки.";
+  browse((cur && cur.status.cwd) || menuCwd);
+}
+$("menuBtn").onclick = openMenu;
+$("closeMenu").onclick = () => $("menu").close();
+$("settingsBtn").onclick = () => menuView(true);
+$("settingsBack").onclick = () => menuView(false);
+$("newSess").onclick = () => openSession(menuCwd);
+$("logout").onclick = async () => { $("menu").close(); await fetch("/api/logout", { method: "POST" }); connect(); };
+// --- обзор изменений git (только чтение) ---
+// Под папкой активной вкладки — «⎇ ветка · N изм.»; тап открывает список файлов с diff и коммиты.
+const enc = encodeURIComponent;
+const gitLoading = new Set();
+async function refreshGit(T) {
+  const cwd = T.status.cwd;
+  if (!cwd || gitLoading.has(T)) return;
+  gitLoading.add(T);
+  try {
+    const r = await api(`/api/git/status?cwd=${enc(cwd)}`);
+    T.git = r.ok ? await r.json() : null;
+  } catch (e) {
+    T.git = null;
+  } finally {
+    gitLoading.delete(T);
+  }
+  T.gitAt = Date.now();
+  if (T === cur) { renderGitBtn(); if ($("git").open) renderGit(); }
+}
+const rtf = new Intl.RelativeTimeFormat("ru", { numeric: "auto" });
+function ago(ts) {
+  const s = ts - Date.now() / 1000, a = Math.abs(s);
+  return a < 60 ? "только что" : a < 3600 ? rtf.format(Math.round(s / 60), "minute") : a < 86400 ? rtf.format(Math.round(s / 3600), "hour")
+    : a < 30 * 86400 ? rtf.format(Math.round(s / 86400), "day") : new Date(ts * 1000).toLocaleDateString();
+}
+const branchText = (g) => "⎇ " + g.branch + (g.ahead ? " ↑" + g.ahead : "") + (g.behind ? " ↓" + g.behind : "");
+function renderGitBtn() {
+  const g = cur && cur.git, b = $("gitBtn");
+  b.hidden = !(g && g.repo);
+  if (b.hidden) return;
+  const n = g.files.length;
+  setTile("gitBtn", n ? "warn" : "plain", n || "", branchText(g) + " · " + (n ? n + " изм." : "без изменений"));
+}
+function renderGit() {
+  const g = cur && cur.git, body = $("gitBody");
+  if (!g || !g.repo) {
+    $("gitTitle").textContent = "Изменения";
+    $("gitSub").textContent = (cur && cur.status.cwd) || "";
+    body.replaceChildren(el("p", "empty", g === undefined ? "Загрузка…" : "Папка вкладки — не git-репозиторий"));
+    return;
+  }
+  $("gitTitle").textContent = branchText(g);
+  $("gitSub").textContent = g.repo;
+  // раскрытые файлы и коммиты остаются раскрытыми после обновления (и перечитываются)
+  const open = new Set([...body.querySelectorAll("details.gf[open]")].map((d) => d.dataset.key));
+  const parts = [el("h3", "", g.files.length ? "Не закоммичено: " + g.files.length : "Незакоммиченных изменений нет")];
+  for (const f of g.files) parts.push(fileItem(g, f, open));
+  parts.push(el("h3", "", "Последние коммиты"));
+  if (!g.commits.length) parts.push(el("p", "empty", "Коммитов ещё нет"));
+  for (const c of g.commits) parts.push(commitItem(g, c, open));
+  body.replaceChildren(...parts);
+}
+const ST_NAMES = { M: "изменён", A: "добавлен", D: "удалён", R: "переименован", C: "скопирован", T: "сменился тип", U: "конфликт" };
+function fileItem(g, f, open) {
+  const untracked = f.x === "?";
+  const letter = untracked ? "+" : f.x !== " " ? f.x : f.y;
+  const d = el("details", "gf");
+  d.dataset.key = "f:" + f.path;
+  const sum = el("summary");
+  const st = el("span", "st " + (untracked ? "A" : letter === "U" ? "D" : letter), letter);
+  st.title = untracked ? "новый, ещё не в git" : ST_NAMES[letter] || letter;
+  const name = el("span", "p", f.path);
+  if (f.orig) name.appendChild(el("small", "", " ← " + f.orig));
+  sum.append(st, name);
+  if (f.add != null || f.del != null) {
+    const n = el("span", "nums");
+    n.append(el("span", "a", "+" + (f.add ?? 0)), " ", el("span", "d", "−" + (f.del ?? 0)));
+    sum.appendChild(n);
+  }
+  d.appendChild(sum);
+  lazyDiff(d, `/api/git/diff?cwd=${enc(g.repo)}&path=${enc(f.path)}` + (f.orig ? `&orig=${enc(f.orig)}` : "") + (untracked ? "&untracked=1" : ""));
+  if (open.has(d.dataset.key)) d.open = true;
+  return d;
+}
+function commitItem(g, c, open) {
+  const d = el("details", "gf");
+  d.dataset.key = "c:" + c.rev;
+  const sum = el("summary");
+  sum.append(el("span", "nums", c.rev), el("span", "p", c.subject), el("span", "when", ago(+c.when)));
+  sum.title = c.author;
+  d.appendChild(sum);
+  lazyDiff(d, `/api/git/show?cwd=${enc(g.repo)}&rev=${enc(c.rev)}`);
+  if (open.has(d.dataset.key)) d.open = true;
+  return d;
+}
+// diff грузится при первом раскрытии
+function lazyDiff(d, url) {
+  let box = null;
+  d.addEventListener("toggle", async () => {
+    if (!d.open || box) return;
+    box = d.appendChild(el("div", "diff"));
+    box.appendChild(el("div", "note", "Загрузка…"));
+    try {
+      const r = await api(url);
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.detail || r.status);
+      renderDiff(box, data);
+    } catch (e) {
+      box.replaceChildren(el("div", "note", "Ошибка: " + e.message + " (сверните и раскройте, чтобы повторить)"));
+      const failed = box;
+      box = null;
+      d.addEventListener("toggle", () => failed.remove(), { once: true });
+    }
+  });
+}
+// Рендер unified diff: номер строки (новый, у удалённых — старый), перенос длинных строк — под телефон.
+// Строки до первого @@ (заголовки, сообщение коммита, --stat) — серым.
+function renderDiff(box, data) {
+  const out = [];
+  const row = (no, text, cls) => {
+    const r = el("div", "ln " + cls);
+    r.append(el("span", "no", no === "" ? "" : String(no)), el("span", "tx", text));
+    return r;
+  };
+  if (data.list) out.push(el("div", "meta", "Новая папка, файлы:\n" + data.text));
+  else if (!data.text.trim()) out.push(el("div", "note", "Содержимое не менялось (например, только права файла)"));
+  else {
+    const lines = data.text.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    let o = 0, n = 0, head = true, m;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (i >= 5000) { out.push(el("div", "note", "…дальше не показано: слишком длинно")); break; }
+      if (l.startsWith("diff --git ")) { head = true; out.push(el("div", "fh", (l.match(/ b\/(.*)$/) || [, l])[1])); continue; }
+      if ((m = l.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/))) { o = +m[1]; n = +m[2]; head = false; out.push(row("", l, "hunk")); continue; }
+      if (head || l[0] === "\\") { out.push(el("div", "meta", l)); continue; }
+      if (l[0] === "+") out.push(row(n++, l, "add"));
+      else if (l[0] === "-") out.push(row(o++, l, "del"));
+      else { out.push(row(n, l, "")); o++; n++; }
+    }
+    if (data.truncated) out.push(el("div", "note", "…вывод обрезан (больше 512 КБ)"));
+  }
+  box.replaceChildren(...out);
+}
+$("gitBtn").onclick = () => { $("git").showModal(); renderGit(); if (cur) refreshGit(cur); };
+$("gitRefresh").onclick = () => cur && refreshGit(cur);
+$("gitClose").onclick = () => $("git").close();
+
+// --- терминал: шелл пользователя в папке вкладки ---
+// У каждой вкладки свой шелл на сервере; он живёт и без страницы. Страница помнит, сколько байт
+// вывода уже видела (seen), и при переподключении получает только пропущенное — без повторов.
+const terms = new Map();  // id вкладки -> { term, fit, box, ws, seen, dead, retry, timer, cwd }
+let shownTerm = null, xtermLoad = null;
+const mods = { ctrl: false, alt: false };
+function loadXterm() {
+  return xtermLoad ??= new Promise((ok, fail) => {
+    const css = document.createElement("link");
+    css.rel = "stylesheet"; css.href = "/vendor/xterm.css?v=6.0.0";
+    document.head.append(css);
+    let n = 0;
+    for (const src of ["/vendor/xterm.js?v=6.0.0", "/vendor/addon-fit.js?v=0.11.0"]) {
+      const s = document.createElement("script");
+      s.src = src; s.async = false;  // по порядку: аддон после самого xterm
+      s.onload = () => ++n === 2 && ok();
+      s.onerror = () => { xtermLoad = null; fail(new Error("Не загрузился " + src)); };
+      document.head.append(s);
+    }
+  });
+}
+const termPx = () => Math.round(13 * fontNow() / 100);
+function termTheme() {
+  const cs = getComputedStyle(document.documentElement), v = (n) => cs.getPropertyValue(n).trim();
+  const t = { background: v("--bg"), foreground: v("--fg"), cursor: v("--accent"), cursorAccent: v("--bg"), selectionBackground: v("--line") };
+  // стандартные белый и жёлтый на светлом фоне не читаются
+  return isDark() ? t : { ...t, black: "#1f1e1c", white: "#77736b", brightWhite: "#4a4740", yellow: "#8a6500", brightYellow: "#a07800" };
+}
+function termStyle() {
+  for (const X of terms.values()) { X.term.options.fontSize = termPx(); X.term.options.theme = termTheme(); }
+  termFit();
+}
+function termFit() {
+  const X = terms.get(shownTerm);
+  if (X && $("term").open) try { X.fit.fit(); } catch (e) {}
+}
+function termFor(T) {
+  let X = terms.get(T.id);
+  if (X) return X;
+  const box = el("div", "tbox");
+  $("termBody").append(box);
+  const term = new Terminal({ fontFamily: 'ui-monospace, Menlo, "DejaVu Sans Mono", Consolas, monospace', fontSize: termPx(),
+                              theme: termTheme(), scrollback: 5000, cursorBlink: true });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(box);
+  X = { id: T.id, term, fit, box, ws: null, seen: 0, dead: false, retry: 0, timer: 0, cwd: T.status.cwd || "" };
+  term.onData((d) => termInput(X, d));
+  term.onResize(({ rows, cols }) => termSend(X, { rows, cols }));
+  terms.set(T.id, X);
+  return X;
+}
+function termDrop(id) {
+  const X = terms.get(id);
+  if (!X) return;
+  termDisconnect(X);
+  X.term.dispose(); X.box.remove(); terms.delete(id);
+}
+function termSend(X, obj) {
+  if (X.ws && X.ws.readyState === 1) { X.ws.send(JSON.stringify(obj)); return true; }
+  return false;
+}
+function termNote(X, text, bad) {
+  X.note = text; X.bad = !!bad;
+  if (shownTerm === X.id) renderTermHead();
+}
+function renderTermHead() {
+  const X = terms.get(shownTerm);
+  $("termSub").textContent = X ? X.cwd + (X.note ? " · " + X.note : "") : "";
+  $("termSub").classList.toggle("bad", !!(X && X.bad));
+}
+function termConnect(X) {
+  termDisconnect(X);
+  const { rows, cols } = X.term, proto = location.protocol === "https:" ? "wss" : "ws";
+  const s = new WebSocket(`${proto}://${location.host}/ws/term?tab=${enc(X.id)}&seen=${X.seen}&rows=${rows}&cols=${cols}`);
+  s.binaryType = "arraybuffer";
+  X.ws = s;
+  termNote(X, "подключение…");
+  // без этого соединение может висеть минутами, пока сеть молча теряет пакеты
+  clearTimeout(X.openTimer);
+  X.openTimer = setTimeout(() => { if (X.ws === s && s.readyState === 0) s.close(); }, 8000);
+  s.onmessage = (e) => {
+    if (typeof e.data !== "string") { X.seen += e.data.byteLength; X.term.write(new Uint8Array(e.data)); return; }
+    const m = JSON.parse(e.data);
+    if (m.t === "hello") {
+      if (m.reset) X.term.reset();
+      X.seen = m.at; X.cwd = m.cwd; X.retry = 0;
+      termNote(X, "");
+    } else if (m.t === "exit" || m.t === "error") {
+      X.dead = true; X.seen = 0;  // следующий шелл — новый вывод с нуля
+      X.term.write(m.t === "error" ? "\r\n\x1b[31m" + m.text + "\x1b[0m"
+                                   : "\r\n\x1b[2m[шелл завершён" + (m.code ? ", код " + m.code : "") + "]\x1b[0m");
+      X.term.write("\r\n\x1b[2m[любая клавиша — новый шелл]\x1b[0m\r\n");
+      termNote(X, "шелл завершён");
+    }
+  };
+  s.onclose = (e) => {
+    if (X.ws !== s) return;
+    X.ws = null;
+    if (X.dead || shownTerm !== X.id || !$("term").open) return;  // окно закрыто — подключимся при открытии
+    if (e.code === 4401) { termNote(X, "нужен вход", true); login().then((ok) => ok && termConnect(X)); return; }
+    const delay = Math.min(1000 * 2 ** X.retry++, 10000);
+    termNote(X, "нет связи · повтор через " + Math.round(delay / 1000) + " с", true);
+    X.timer = setTimeout(() => termConnect(X), delay);
+  };
+}
+function termDisconnect(X) {
+  clearTimeout(X.timer);
+  clearTimeout(X.openTimer);
+  if (X.ws) { const s = X.ws; X.ws = null; s.onclose = s.onmessage = null; try { s.close(); } catch (e) {} }
+}
+function termInput(X, d) {
+  if (X.dead) { X.dead = false; termConnect(X); return; }
+  if (mods.ctrl && d.length === 1) {
+    const c = d.toUpperCase().charCodeAt(0);
+    if (c >= 64 && c <= 95) d = String.fromCharCode(c - 64);
+    else if (d === " ") d = "\x00";
+  }
+  if (mods.alt) d = "\x1b" + d;
+  if (mods.ctrl || mods.alt) setMods(false);
+  if (!termSend(X, { in: d }) && !X.ws) termConnect(X);
+}
+function setMods(on, which) {
+  if (which) mods[which] = on; else mods.ctrl = mods.alt = false;
+  for (const b of $("keys").querySelectorAll("[data-mod]")) b.classList.toggle("on", mods[b.dataset.mod]);
+}
+const KEYS = { esc: "\x1b", tab: "\t", "^C": "\x03", home: "\x1b[H", end: "\x1b[F", pgup: "\x1b[5~", pgdn: "\x1b[6~" };
+const ARROWS = { up: "A", down: "B", right: "C", left: "D" };
+// кнопки не забирают фокус у терминала — экранная клавиатура не прячется
+$("keys").addEventListener("pointerdown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
+$("keys").addEventListener("click", (e) => {
+  const b = e.target.closest("button"), X = terms.get(shownTerm);
+  if (!b || !X) return;
+  if (b.dataset.mod) { setMods(!mods[b.dataset.mod], b.dataset.mod); return; }
+  const k = b.dataset.k;
+  // в vim, less и т. п. стрелки шлются в «режиме приложения»
+  const seq = ARROWS[k] ? (X.term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") + ARROWS[k] : KEYS[k] ?? k;
+  if (ARROWS[k] || KEYS[k]) setMods(false);  // Ctrl/Alt применяются только к символам
+  termInput(X, seq);
+  X.term.focus();
+});
+async function openTerm() {
+  if (!cur) return;
+  const T = cur;
+  $("term").showModal();
+  shownTerm = T.id;
+  $("termSub").textContent = "загрузка…";
+  try { await loadXterm(); } catch (e) { $("termSub").textContent = e.message; $("termSub").classList.add("bad"); return; }
+  if (shownTerm !== T.id || !$("term").open) return;
+  const X = termFor(T);
+  for (const Y of terms.values()) Y.box.hidden = Y !== X;
+  renderTermHead();
+  requestAnimationFrame(() => {
+    termFit();
+    if (!X.ws && !X.dead) termConnect(X);
+    X.term.focus();
+  });
+}
+$("termBtn").onclick = () => { hidePop(); openTerm(); };
+$("termClose").onclick = () => $("term").close();
+// Esc нужен в терминале (vim), окно им не закрываем
+$("term").addEventListener("cancel", (e) => e.preventDefault());
+$("term").addEventListener("close", () => {
+  const X = terms.get(shownTerm);
+  shownTerm = null;
+  setMods(false);
+  if (X) termDisconnect(X);  // шелл на сервере продолжает работать
+});
+$("termPaste").onclick = async () => {
+  const X = terms.get(shownTerm);
+  if (!X) return;
+  try { X.term.paste(await navigator.clipboard.readText()); } catch (e) { termNote(X, "нет доступа к буферу обмена", true); }
+  X.term.focus();
+};
+$("termCopy").onclick = async () => {
+  const X = terms.get(shownTerm);
+  if (!X) return;
+  const sel = X.term.getSelection();
+  try { if (sel) await navigator.clipboard.writeText(sel); termNote(X, sel ? "скопировано" : "ничего не выделено"); }
+  catch (e) { termNote(X, "нет доступа к буферу обмена", true); }
+};
+new ResizeObserver(termFit).observe($("termBody"));
+
+// Кнопка «скопировать» у блоков кода. Обработчик один на всю страницу: недописанный ответ
+// перерисовывается каждый кадр, и кнопки создаются заново.
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* ниже — запасной способ */ }
+  const ta = el("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  ta.remove();
+  return ok;
+}
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest(".msg.text .code .fs, .msg.text .tblfs");
+  if (!btn) return;
+  if (btn.classList.contains("tblfs")) {
+    const tbl = btn.previousElementSibling.cloneNode(true);
+    return openFull("Таблица", "строк: " + tbl.querySelectorAll("tbody tr").length, tbl, tbl.innerText);
+  }
+  const box = btn.parentElement, code = box.querySelector("pre code").cloneNode(true);
+  code.querySelectorAll(".cursor").forEach((c) => c.remove());
+  const text = code.textContent, pre = el("pre");
+  pre.appendChild(el("code", "", text));
+  const wrap = el("div", "code");
+  wrap.appendChild(pre);
+  openFull(box.dataset.lang || "Текст", "строк: " + text.split("\n").length, wrap, text);
+});
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest(".msg.text .code .copy");
+  if (!btn) return;
+  const code = btn.parentElement.querySelector("pre code").cloneNode(true);
+  code.querySelectorAll(".cursor").forEach((c) => c.remove());
+  const ok = await copyText(code.textContent);
+  btn.textContent = ok ? "✓" : "✕";
+  btn.title = ok ? "Скопировано" : "Нет доступа к буферу обмена";
+  btn.classList.toggle("done", ok);
+  setTimeout(() => { btn.textContent = "⧉"; btn.title = "Скопировать"; btn.classList.remove("done"); }, 1500);
+});
+// Свайп пальцем листает историю: сам xterm на касания не прокручивает. В vim, less и т. п. — стрелками.
+let touchY = null, touchAcc = 0;
+$("termBody").addEventListener("touchstart", (e) => { touchY = e.touches.length === 1 ? e.touches[0].clientY : null; touchAcc = 0; }, { passive: true });
+$("termBody").addEventListener("touchmove", (e) => {
+  const X = terms.get(shownTerm);
+  if (touchY === null || !X) return;
+  const y = e.touches[0].clientY, h = X.box.clientHeight / X.term.rows;
+  touchAcc += touchY - y; touchY = y;
+  const n = Math.trunc(touchAcc / h);
+  e.preventDefault();
+  if (!n) return;
+  touchAcc -= n * h;
+  if (X.term.buffer.active.type === "alternate") {
+    termSend(X, { in: ((X.term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") + (n > 0 ? "B" : "A")).repeat(Math.abs(n)) });
+  } else X.term.scrollLines(n);
+}, { passive: false });
+$("themeBtn").addEventListener("click", termStyle);
+darkQuery.addEventListener("change", termStyle);
+for (const id of ["fontDown", "fontUp", "fontVal"]) $(id).addEventListener("click", termStyle);
+// телефон проснулся: сокет мог умереть молча — переподключаемся, пропущенное придёт по seen
+function termKick() {
+  const X = terms.get(shownTerm);
+  if (X && !X.dead && $("term").open) termConnect(X);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) termKick(); });
+addEventListener("online", termKick);
+addEventListener("pageshow", (e) => { if (e.persisted) termKick(); });
+
+// --- загрузка файлов в ~/incoming: путь вставляется в сообщение той вкладки, откуда грузили ---
+function uploadFiles(files) { for (const f of files) uploadOne(f); }
+function uploadOne(file) {
+  const T = cur, name = file.name || "image.png";
+  const chip = el("span", "up", "⏫ " + name + " · 0%");
+  $("uploads").hidden = false;
+  $("uploads").appendChild(chip);
+  const hide = () => { chip.remove(); if (!$("uploads").children.length) $("uploads").hidden = true; };
+  const fail = (msg) => { chip.className = "up err"; chip.textContent = "✕ " + name + ": " + msg; chip.title = "Скрыть"; chip.onclick = hide; };
+  const xhr = new XMLHttpRequest();  // у fetch нет прогресса отправки
+  xhr.open("POST", "/api/upload?name=" + enc(name));
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) chip.textContent = "⏫ " + name + " · " + Math.round(e.loaded / e.total * 100) + "%"; };
+  xhr.onerror = () => fail("нет связи");
+  xhr.onload = () => {
+    if (xhr.status === 401) { hide(); login().then((ok) => ok && uploadOne(file)); return; }
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch (e) {}
+    if (xhr.status !== 200) return fail(data.detail || "ошибка " + xhr.status);
+    chip.className = "up ok";
+    chip.textContent = "✓ " + data.path.split("/").pop();
+    setTimeout(hide, 4000);
+    const add = (v) => (v.trim() ? v.replace(/\s*$/, "\n") : "") + data.path + "\n";
+    if (T && T !== cur) T.draft = add(T.draft);
+    else { input.value = add(input.value); grow(); }
+    saveDrafts();
+  };
+  xhr.send(file);
+}
+$("attach").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { uploadFiles([...e.target.files]); e.target.value = ""; };
+// на компьютере: вставить скриншот из буфера или перетащить файлы на страницу
+input.addEventListener("paste", (e) => {
+  const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+  if (files.length) { e.preventDefault(); uploadFiles(files); }
+});
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+document.addEventListener("dragover", (e) => { if (hasFiles(e)) { e.preventDefault(); document.body.classList.add("drop"); } });
+document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("drop"); });
+document.addEventListener("drop", (e) => {
+  document.body.classList.remove("drop");
+  if (hasFiles(e)) { e.preventDefault(); uploadFiles([...e.dataTransfer.files]); }
+});
+
+// --- push-уведомления на заблокированный телефон (Web Push) ---
+// Сервер шлёт push, только когда на интерфейс никто не смотрит: страница сообщает ему,
+// видна ли она и трогали ли её недавно (presence). Тап по уведомлению открывает нужную вкладку.
+let pushOn = false, lastActive = 0;
+function sendPresence(active) {
+  if (active) lastActive = Date.now();
+  send({ type: "presence", visible: !document.hidden, active: !!active });
+}
+document.addEventListener("visibilitychange", () => sendPresence(!document.hidden));
+for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+  addEventListener(ev, () => { if (Date.now() - lastActive > 20000) sendPresence(true); }, { passive: true, capture: true });
+}
+
+const swReady = "serviceWorker" in navigator
+  ? navigator.serviceWorker.register("/sw.js").then(() => navigator.serviceWorker.ready).catch(() => null)
+  : Promise.resolve(null);
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data && e.data.type === "focus-tab" && tabs.has(e.data.tab)) switchTab(e.data.tab);
+  });
+}
+const b64key = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+async function pushState() {
+  const reg = await swReady;
+  if (!reg || !("PushManager" in window)) return { reg: null, sub: null };
+  return { reg, sub: await reg.pushManager.getSubscription() };
+}
+async function renderPush(note) {
+  const { reg, sub } = await pushState();
+  pushOn = !!sub && Notification.permission === "granted";
+  $("pushToggle").textContent = pushOn ? "Выключить" : "Включить";
+  $("pushToggle").disabled = !reg;
+  $("pushTest").hidden = !pushOn;
+  $("pushNote").textContent = note || (!reg
+    ? "Браузер не поддерживает push (нужен HTTPS и Chrome/Firefox; на iPhone — с главного экрана)."
+    : pushOn ? "Включены. Придут, когда Claude просит разрешение, задаёт вопрос, закончил или упал, — если вы в этот момент не смотрите на интерфейс."
+    : Notification.permission === "denied" ? "Уведомления запрещены в настройках браузера для этого сайта — разрешите их там."
+    : "Выключены.");
+}
+$("pushToggle").onclick = async () => {
+  try {
+    const { reg, sub } = await pushState();
+    if (sub && Notification.permission === "granted") {
+      await sub.unsubscribe();
+      await api("/api/push/unsubscribe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: sub.endpoint }) });
+      return renderPush("Выключены на этом устройстве.");
+    }
+    if (await Notification.requestPermission() !== "granted") return renderPush();
+    const r = await api("/api/push/key");
+    const { key } = await r.json();
+    if (!r.ok) throw new Error("сервер не дал ключ");
+    let s = await reg.pushManager.getSubscription();
+    // подписка от старого ключа сервера не сработает — переподписываемся
+    if (s && btoa(String.fromCharCode(...new Uint8Array(s.options.applicationServerKey || []))) !== btoa(String.fromCharCode(...b64key(key)))) {
+      await s.unsubscribe(); s = null;
+    }
+    s ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64key(key) });
+    const r2 = await api("/api/push/subscribe", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                  body: JSON.stringify({ subscription: s.toJSON(), label: navigator.userAgent }) });
+    if (!r2.ok) throw new Error("сервер не принял подписку");
+    renderPush("Включены. Нажмите «Проверить» и заблокируйте телефон — придёт тестовое уведомление.");
+  } catch (e) { renderPush("Не получилось: " + e.message); }
+};
+$("pushTest").onclick = async () => {
+  const { sub } = await pushState();
+  if (!sub) return renderPush();
+  // ответ сервера — через 3 с, чтобы успеть заблокировать телефон или свернуть браузер
+  $("pushNote").textContent = "Через 3 с придёт тестовое уведомление…";
+  setTimeout(async () => {
+    const r = await api("/api/push/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: sub.endpoint }) });
+    const d = await r.json().catch(() => ({}));
+    $("pushNote").textContent = r.ok ? "Отправлено. Если не пришло — проверьте, что уведомления Chrome не отключены в настройках Android." : "Ошибка: " + (d.detail || r.status);
+  }, 3000);
+};
+renderPush();
+
+// Переход со старой версии, где токен лежал в localStorage: входим им молча.
+// Удаляем его только после первого успешного подключения — если новая версия
+// не заработает и сервер откатится, старая страница найдёт токен на месте.
+let legacyToken = null;
+try { legacyToken = localStorage.getItem("webui_token"); } catch (e) {}
+(legacyToken ? fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+                                     body: JSON.stringify({ token: legacyToken }) }).catch(() => {})
+             : Promise.resolve()).then(connect);
+</script>
+</body>
+</html>
